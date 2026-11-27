@@ -128,6 +128,36 @@ class CaptureOverlayTests(unittest.TestCase):
         api.SetLayeredWindowAttributes.assert_called_once()
         self.assertEqual(window.windowOpacity(), 1.0)
 
+    def test_minimize_keeps_background_hidden_during_translation_and_restores_geometry(self):
+        window, cfg = self.window(True)
+        window.show()
+        window.setGeometry(40, 50, 540, 260)
+        self.app.processEvents()
+        geometry = window.geometry()
+        saved = (cfg.overlay.x, cfg.overlay.y, cfg.overlay.width, cfg.overlay.height)
+        window._minimize_btn.click()
+        self.app.processEvents()
+        self.assertTrue(window.isMinimized())
+        self.assertFalse(window._background_layer.isVisible())
+
+        # Match the display callback used when a background translation finishes.
+        window.show()
+        window.update_text("学校", "学校里的新台词")
+        window.save_geometry_to_config()
+        self.app.processEvents()
+        self.assertTrue(window.isMinimized())
+        self.assertFalse(window._background_layer.isVisible())
+        self.assertEqual((cfg.overlay.x, cfg.overlay.y, cfg.overlay.width, cfg.overlay.height), saved)
+
+        window.toggle_visible()
+        self.app.processEvents()
+        self.assertFalse(window.isMinimized())
+        self.assertTrue(window.isVisible())
+        self.assertTrue(window._background_layer.isVisible())
+        self.assertEqual(window.geometry(), geometry)
+        self.assertEqual(window._background_layer.geometry(), geometry)
+        self.assertEqual(window._en_label.text(), "学校里的新台词")
+
     def test_visible_backdrop_forwards_drag_and_context_input_to_overlay(self):
         window, cfg = self.window(True)
         event = Mock()

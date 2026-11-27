@@ -305,7 +305,7 @@ class ObservationOverlayTests(unittest.TestCase):
         self.assertTrue(self.overlay._capture_btn.isEnabled())
 
     def test_minimum_width_controls_do_not_overlap_and_status_stays_below_subtitles(self):
-        self.overlay.resize(480, 150)
+        self.overlay.resize(self.overlay.minimumWidth(), 150)
         self.overlay.set_observation_status("后台状态" * 100)
         self.overlay.show()
         for _ in range(5):
@@ -313,10 +313,11 @@ class ObservationOverlayTests(unittest.TestCase):
         controls = [self.overlay._capture_btn, self.overlay._window_btn,
                     self.overlay._translation_mode_btn, self.overlay._observation_btn,
                     self.overlay._retry_btn, self.overlay._context_btn,
-                    self.overlay._backlog_btn, self.overlay._gear_btn, self.overlay._exit_btn]
+                    self.overlay._backlog_btn, self.overlay._gear_btn,
+                    self.overlay._minimize_btn, self.overlay._exit_btn]
         for left, right in zip(controls, controls[1:]):
             self.assertLess(left.geometry().right(), right.geometry().left())
-        self.assertEqual(self.overlay.width(), 480)
+        self.assertEqual(self.overlay.width(), self.overlay.minimumWidth())
         self.assertGreater(self.overlay._observation_status_label.geometry().top(),
                            self.overlay._subtitle_scroll.geometry().bottom())
 

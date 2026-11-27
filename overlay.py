@@ -438,6 +438,7 @@ class OverlayWindow(QWidget):
         self.setWindowFlags(
             Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowMinimizeButtonHint
             | Qt.WindowType.Window
         )
         self._native_window_opacity = _NATIVE_WINDOW_OPACITY
@@ -450,7 +451,7 @@ class OverlayWindow(QWidget):
         else:
             self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        self.setMinimumSize(480, 150)
+        self.setMinimumSize(510, 150)
 
     def _setup_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -540,6 +541,14 @@ class OverlayWindow(QWidget):
         )
         self._exit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._exit_btn.clicked.connect(QApplication.instance().quit)
+
+        self._minimize_btn = QPushButton("−", self)
+        self._minimize_btn.setFixedSize(22, 22)
+        self._minimize_btn.setStyleSheet(self._gear_btn.styleSheet())
+        self._minimize_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._minimize_btn.setToolTip("最小化到任务栏（Ctrl+Alt+H 恢复）")
+        self._minimize_btn.setAccessibleName("最小化窗口")
+        self._minimize_btn.clicked.connect(self.showMinimized)
 
         self._backlog_btn = QPushButton("≡", self)
         self._backlog_btn.setFixedSize(22, 22)
@@ -642,7 +651,9 @@ class OverlayWindow(QWidget):
     def _position_top_buttons(self) -> None:
         exit_x = self.width() - self._exit_btn.width() - 4
         self._exit_btn.move(exit_x, 4)
-        gear_x = exit_x - self._gear_btn.width() - 4
+        minimize_x = exit_x - self._minimize_btn.width() - 4
+        self._minimize_btn.move(minimize_x, 4)
+        gear_x = minimize_x - self._gear_btn.width() - 4
         self._gear_btn.move(gear_x, 4)
         backlog_x = gear_x - self._backlog_btn.width() - 4
         self._backlog_btn.move(backlog_x, 4)
@@ -736,7 +747,9 @@ class OverlayWindow(QWidget):
         )
 
     def toggle_visible(self) -> None:
-        if self.isVisible():
+        if self.isMinimized():
+            self.showNormal()
+        elif self.isVisible():
             self.hide()
         else:
             self.show()
@@ -843,6 +856,8 @@ class OverlayWindow(QWidget):
 
     def save_geometry_to_config(self) -> None:
         """Update the OverlayConfig with the current window geometry."""
+        if self.isMinimized():
+            return  # Preserve the last usable position and size for next launch.
         geo = self.geometry()
         self._cfg.overlay.x = geo.x()
         self._cfg.overlay.y = geo.y()
