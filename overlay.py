@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import logging
 import os
 import sys
 
+from PyQt6 import sip
 from PyQt6.QtCore import Qt, QPoint, QSize, QTimer, QEvent
 from PyQt6.QtGui import QColor, QFont, QPainter
 from PyQt6.QtWidgets import (
@@ -21,6 +23,7 @@ from process_catalog import ProcessEntry, list_process_entries
 from background_layer import BackgroundLayer, FOREGROUND_KEY
 
 _NATIVE_WINDOW_OPACITY = sys.platform == "win32"
+logger = logging.getLogger(__name__)
 
 
 class _ResizeGrip(QWidget):
@@ -747,6 +750,8 @@ class OverlayWindow(QWidget):
         )
 
     def toggle_visible(self) -> None:
+        if self.settings_open:
+            return  # Keep the editor (or its color picker) in place.
         if self.isMinimized():
             self.showNormal()
         elif self.isVisible():
@@ -1015,6 +1020,10 @@ class OverlayWindow(QWidget):
     # Settings
     # ------------------------------------------------------------------
 
+    @property
+    def settings_open(self) -> bool:
+        return self._settings_dialog is not None
+
     def _open_settings(self) -> None:
         from settings import SettingsDialog  # lazy import avoids circular
         if self._settings_dialog is not None:
@@ -1022,21 +1031,31 @@ class OverlayWindow(QWidget):
             self._settings_dialog.raise_()
             return
 
+        logger.info("Opening settings")
         dialog = SettingsDialog(self._cfg, self, self._save_fn,
                                 self._screenshot_service, self._hooker)
         self._settings_dialog = dialog
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        # Keep the previous application-modal behavior without exec()'s nested
-        # event loop. Qt's open() is asynchronous too, but changes to WindowModal.
-        dialog.setModal(True)
         dialog.finished.connect(lambda _result, current=dialog: self._release_settings_dialog(current))
         dialog.destroyed.connect(lambda _object=None, current=dialog: self._release_settings_dialog(current))
+        # Qt 6.10.2 can crash in QWindowsWindow::alertWindow while activating
+        # a window blocked by a modal dialog. Lock overlay input locally.
+        self.setEnabled(False)
+        if self._background_layer is not None:
+            self._background_layer.setEnabled(False)
+        dialog.setEnabled(True)  # Override the disabled state inherited from the owner.
         dialog.show()
+        logger.info("Settings shown")
 
     def _release_settings_dialog(self, dialog) -> None:
         # Deferred deletion of a previous dialog may follow opening its successor.
         if self._settings_dialog is dialog:
             self._settings_dialog = None
+            if not sip.isdeleted(self):
+                self.setEnabled(True)
+                if self._background_layer is not None:
+                    self._background_layer.setEnabled(True)
+            logger.info("Settings closed")
 
     # ------------------------------------------------------------------
     # Painting — dark rounded background

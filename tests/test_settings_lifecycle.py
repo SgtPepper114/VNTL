@@ -1,6 +1,7 @@
 """Async settings ownership and modal behavior, using isolated offscreen widgets."""
 from __future__ import annotations
 
+import asyncio
 import copy
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ from config import Config, load_config, save_config
 from overlay import OverlayWindow
 from screenshot_service import ScreenshotService
 from settings import SettingsDialog
+from main import capture_game, capture_observation, translation_blocked_by_dialog
 from tests.test_controller_settings import FakeController, binding
 
 
@@ -68,18 +70,35 @@ class SettingsLifecycleTests(unittest.TestCase):
         dialog = self.overlay._settings_dialog
         self.assertIsInstance(dialog, SettingsDialog)
         self.assertTrue(dialog.isVisible())
-        self.assertIs(self.app.activeModalWidget(), dialog)
+        self.assertIsNone(self.app.activeModalWidget())
+        self.assertTrue(dialog.isEnabled())
+        self.assertTrue(dialog._game_title_edit.isEnabled())
+        self.assertFalse(self.overlay.isEnabled())
+        self.assertTrue(translation_blocked_by_dialog(self.overlay))
         return dialog
 
-    def test_open_returns_with_application_modal_dialog_and_outer_timer_runs(self):
+    def test_open_keeps_settings_interactive_without_native_modality(self):
         callbacks = []
         QTimer.singleShot(0, lambda: callbacks.append("outer loop resumed"))
         dialog = self.open_settings()
-        self.assertEqual(dialog.windowModality(), Qt.WindowModality.ApplicationModal)
+        self.assertEqual(dialog.windowModality(), Qt.WindowModality.NonModal)
         self.assertTrue(dialog.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose))
+        self.overlay.toggle_visible()
+        self.assertTrue(self.overlay.isVisible())
+        self.assertTrue(dialog.isVisible())
         self.assertEqual(callbacks, [])
         self.app.processEvents()
         self.assertEqual(callbacks, ["outer loop resumed"])
+
+    def test_modeless_settings_pause_both_capture_paths_until_closed(self):
+        dialog = self.open_settings()
+        service = Mock()
+        for capture in (capture_game, capture_observation):
+            with self.assertRaisesRegex(RuntimeError, "设置"):
+                asyncio.run(capture(service, self.overlay))
+        self.assertEqual(service.mock_calls, [])
+        dialog.close()
+        self.assertFalse(translation_blocked_by_dialog(self.overlay))
 
     def test_repeated_open_reuses_one_dialog_and_preserves_its_draft(self):
         with patch("settings.SettingsDialog", wraps=SettingsDialog) as factory:
@@ -95,6 +114,7 @@ class SettingsLifecycleTests(unittest.TestCase):
 
     def assert_finished_cleanly(self, dialog):
         self.assertIsNone(self.overlay._settings_dialog)
+        self.assertTrue(self.overlay.isEnabled())
         self.assertIsNone(self.app.activeModalWidget())
         self.assertFalse(dialog._controller_status_timer.isActive())
         self.assertFalse(dialog._controller_signal_connected)
@@ -156,6 +176,7 @@ class SettingsLifecycleTests(unittest.TestCase):
         finished.assert_not_called()
         self.assertTrue(sip.isdeleted(dialog))
         self.assertIsNone(self.overlay._settings_dialog)
+        self.assertTrue(self.overlay.isEnabled())
         self.assertIsNot(self.open_settings(), dialog)
 
 

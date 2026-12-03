@@ -86,17 +86,21 @@ def exclude_capture_windows(screenshots: ScreenshotService) -> None:
             raise RuntimeError(screenshots.exclusion_error_text())
 
 
-async def capture_game(screenshots: ScreenshotService) -> str:
+def translation_blocked_by_dialog(overlay: OverlayWindow | None = None) -> bool:
+    return QApplication.activeModalWidget() is not None or (overlay is not None and overlay.settings_open)
+
+
+async def capture_game(screenshots: ScreenshotService, overlay: OverlayWindow | None = None) -> str:
     """Capture on demand while keeping the overlay and its backdrop visible."""
-    if QApplication.activeModalWidget() is not None:
+    if translation_blocked_by_dialog(overlay):
         raise RuntimeError("请先关闭设置或文件选择窗口，再识屏翻译。")
     exclude_capture_windows(screenshots)
     return await asyncio.to_thread(screenshots.capture_for_text)
 
 
-async def capture_observation(screenshots: ScreenshotService):
+async def capture_observation(screenshots: ScreenshotService, overlay: OverlayWindow | None = None):
     """Keep Qt responsive and avoid hiding/showing windows in a capture loop."""
-    if QApplication.activeModalWidget() is not None:
+    if translation_blocked_by_dialog(overlay):
         raise RuntimeError("设置窗口打开时观察暂停，关闭后自动继续。")
     exclude_capture_windows(screenshots)
     return await asyncio.to_thread(screenshots.capture_frame)
@@ -180,7 +184,7 @@ async def _process_inputs(translator, overlay, hooker, screenshots, cfg, context
             if command == "screen":
                 check_provider_key(cfg, "descriptor")
                 logger.info("Translation stage: capture")
-                image = await capture_game(screenshots)
+                image = await capture_game(screenshots, overlay)
                 if not operation_current():
                     continue
                 overlay.show()
@@ -196,7 +200,7 @@ async def _process_inputs(translator, overlay, hooker, screenshots, cfg, context
             elif cfg.screenshot_enabled and screenshots.is_attached and command != "retry":
                 check_provider_key(cfg, "descriptor")
                 logger.info("Translation stage: capture_context")
-                image = await capture_game(screenshots)
+                image = await capture_game(screenshots, overlay)
                 if not operation_current():
                     continue
                 overlay.show_loading("正在读取场景…")
@@ -286,15 +290,15 @@ async def main() -> None:
     screenshots.threshold = cfg.scene_change_threshold
     screenshots.cooldown = cfg.scene_change_cooldown
     def request_screen():
-        if app.activeModalWidget() is not None:
-            logger.info("Screen request deferred: modal dialog open")
+        if translation_blocked_by_dialog(overlay):
+            logger.info("Screen request skipped: dialog open")
         elif not cfg.observation_enabled and overlay.is_busy:
             logger.info("Screen request deferred: translation operation in progress")
         else:
             enqueue(requests, "screen")
 
     def request_controller_screen():
-        if cfg.controller_enabled and app.activeModalWidget() is None:
+        if cfg.controller_enabled and not translation_blocked_by_dialog(overlay):
             logger.info("Controller translation requested: %s", binding_label(cfg.controller_binding))
             request_screen()
 
@@ -346,11 +350,11 @@ async def main() -> None:
 
     observer = ObservationService(
         cfg, context, translator,
-        capture=lambda: capture_observation(screenshots),
+        capture=lambda: capture_observation(screenshots, overlay),
         target_key=lambda: screenshots.generation if screenshots.is_attached else None,
         on_display=display_observation, on_memory=memory_changed,
         on_status=overlay.set_observation_status,
-        can_display=lambda: app.activeModalWidget() is None and not overlay.is_busy,
+        can_display=lambda: not overlay.is_busy and not translation_blocked_by_dialog(overlay),
     )
 
     def target_changed():
