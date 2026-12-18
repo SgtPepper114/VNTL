@@ -17,6 +17,10 @@ dependencies = [
     "onnxruntime==1.31.1",
     "pysdl2==0.9.17",
     "pysdl2-dll==2.32.10",
+    "sherpa-onnx>=2.0.4",
+    "pyaudiowpatch>=0.2.12.9 ; sys_platform == 'win32'",
+    "av>=18.1.1",
+    "numpy>=2.2",
 ]
 
 [dependency-groups]

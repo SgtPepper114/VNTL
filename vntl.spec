@@ -12,11 +12,15 @@ datas = [
 binaries = []
 hiddenimports = [
     'qasync',
+    '_portaudiowpatch',
+    'sherpa_onnx.lib._sherpa_onnx',
     'mss.windows',
     'sdl2dll',
     'sdl2',
 ]
 binaries += collect_dynamic_libs('sdl2dll')
+# ASR runs in a subprocess. Preserve its private ORT library under sherpa_onnx/lib.
+binaries += collect_dynamic_libs('sherpa_onnx')
 
 for package in ('sudachipy', 'sudachidict_core', 'meikiocr'):
     _d, _b, _h = collect_all(package)

@@ -178,7 +178,7 @@ class ObservationService:
         # Mode switches and appearance edits reuse a ready translation. Model,
         # game, crop and prompt changes require fresh observations.
         fields = ("observation_enabled", "auto_game_viewport", "ocr_stable_ms", "ocr_region_top_percent", "ocr_region_bottom_percent",
-                  "game_title", "game_notes", "translator_provider", "translator_model",
+                  "game_title", "game_notes", "glossary", "translator_provider", "translator_model",
                   "translator_system_prompt", "descriptor_provider", "descriptor_model",
                   "descriptor_system_prompt", "translator_max_tokens", "descriptor_max_tokens",
                   "translator_google_thinking_level", "translator_ollama_thinking",

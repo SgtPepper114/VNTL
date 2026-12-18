@@ -8,6 +8,7 @@ from PyQt6.QtCore import Qt, QTimer, QSignalBlocker
 from PyQt6.QtGui import QColor, QFont, QPalette
 from PyQt6.QtWidgets import (
     QCheckBox,
+    QCompleter,
     QColorDialog,
     QComboBox,
     QDialog,
@@ -402,7 +403,7 @@ class SettingsDialog(QDialog):
         self._game_notes_edit.setPlaceholderText(
             "可填写当前篇章、游戏版本，以及翻译偏好，例如：游戏角色名不翻译、术语固定译法、对白语气。"
         )
-        self._game_notes_edit.setMinimumHeight(180)
+        self._game_notes_edit.setFixedHeight(116)
         self._game_notes_edit.setPlainText(normalize_game_text(self._cfg.game_notes, GAME_NOTES_MAX_LENGTH))
         parent.addWidget(self._game_notes_edit)
         self._game_notes_count_label = QLabel()
@@ -411,16 +412,40 @@ class SettingsDialog(QDialog):
         self._game_notes_edit.textChanged.connect(self._on_game_notes_changed)
         self._on_game_notes_changed()
 
+        parent.addWidget(QLabel("固定术语表 · 每行写 日文 → 中文，按当前台词匹配"))
+        self._terms = QTextEdit()
+        self._terms.setAcceptRichText(False)
+        self._terms.setPlaceholderText("先輩 → 前辈\nマスター → 御主")
+        self._terms.setPlainText(self._cfg.glossary)
+        self._terms.setMinimumHeight(110)
+        self._terms.setMaximumHeight(160)
+        parent.addWidget(self._terms)
+        self._profiles = copy.deepcopy(self._cfg.profiles)
+        self._editing_title = self._cfg.game_title
+        self._game_title_edit.setCompleter(QCompleter(sorted(set(self._profiles) | {self._editing_title}), self))
+        self._game_title_edit.textChanged.connect(self._switch_profile)
         instructions = QLabel(
             "点击“保存”后从下一次请求生效。补充说明中的翻译偏好优先于默认翻译规则和旧译文。"
             "已经显示的译文不会自动修改；点击 ↻ 可按新偏好重新翻译当前已识别的日文。\n\n"
             "游戏资料会用于识屏、翻译和剧情摘要，但不覆盖画面原文或算作已读剧情；"
             "模型仍以当前画面及已读内容为依据，不凭作品知识补写剧情。\n\n"
-            "修改游戏信息不会清空已读记忆。切换作品或路线时，请清空剧情记忆，"
-            "或载入对应的记忆文件。"
+            "保存新名称会切换至该作品独立的剧情记忆、说明和术语。输入原名可切回。"
+            "换作品后需重新选择游戏窗口。同一作品的不同路线可单独命名。术语最多保存 32000 字。"
         )
         instructions.setWordWrap(True)
         parent.addWidget(instructions)
+
+    def _switch_profile(self, title):
+        title = title.strip()
+        if title == self._editing_title:
+            return
+        notes, terms = self._game_notes_edit.toPlainText(), self._terms.toPlainText()
+        if self._editing_title in self._profiles or notes or terms or self._editing_title == self._cfg.game_title:
+            self._profiles[self._editing_title] = {"notes": notes, "terms": terms[:32000]}
+        self._editing_title = title
+        profile = self._profiles.get(title, {})
+        self._game_notes_edit.setPlainText(profile.get("notes", ""))
+        self._terms.setPlainText(profile.get("terms", ""))
 
     def _on_game_notes_changed(self) -> None:
         text = self._game_notes_edit.toPlainText()
@@ -763,9 +788,8 @@ class SettingsDialog(QDialog):
         self._translation_mode_combo.setCurrentIndex(max(0, index))
         parent.addWidget(self._translation_mode_combo)
         mode_note = QLabel(
-            "两种模式都会在后台观察游戏、记录进度，并提前翻译新台词。"
-            "手动模式按翻译键显示当前画面的缓存译文；自动模式译好后直接显示。"
-            "切换模式不会清空剧情记忆。"
+            "想只在按键时识屏翻译，请关闭下方的「连续观察游戏画面」。"
+            "开启观察时两种模式都会预译。手动模式按键显示缓存，自动模式译好后直接显示。"
         )
         mode_note.setWordWrap(True)
         parent.addWidget(mode_note)
@@ -975,7 +999,7 @@ class SettingsDialog(QDialog):
         lines_row.addStretch()
         parent.addLayout(lines_row)
         summary_note = QLabel(
-            "台词与场景观察均计入近期记录；达到 token 阈值后在后台整理较早记录，"
+            "达到总阈值后，较早记录凑满 12 条或其自身达到阈值的一半时在后台整理，"
             "不等待下一条翻译，也不占用字幕位置。最近的指定条数保留完整内容。"
             "整理失败会保留原记忆，不会在空闲时连续重试。"
         )
@@ -1328,6 +1352,9 @@ class SettingsDialog(QDialog):
         self._cfg.game_title = normalize_game_text(self._game_title_edit.text(), GAME_TITLE_MAX_LENGTH)
         self._cfg.game_notes = normalize_game_text(self._game_notes_edit.toPlainText(), GAME_NOTES_MAX_LENGTH)
 
+        self._cfg.glossary = normalize_game_text(self._terms.toPlainText(), 32000)
+        self._profiles[self._cfg.game_title] = {"notes": self._cfg.game_notes, "terms": self._cfg.glossary}
+        self._cfg.profiles = self._profiles
         self._cfg.observation_enabled = self._observation_enabled_check.isChecked()
         self._cfg.auto_game_viewport = self._auto_game_viewport_check.isChecked()
         self._cfg.translation_mode = self._translation_mode_combo.currentData()

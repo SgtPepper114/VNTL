@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from dataclasses import dataclass, field, replace
 from uuid import uuid4
 
@@ -40,18 +41,51 @@ class SummarySnapshot:
         return len(self.prefix)
 
 
+def chapter_excerpt(summary: str, limit: int = 1800) -> str:
+    """Keep short sections whole, sharing the rest between long sections."""
+    if len(summary) <= limit:
+        return summary
+    sections = re.split(r"(?m)(?=^(?:#+\s*|\*\*)?[1-4][.、．])", summary)
+    sections = [s.strip() for s in sections if s.strip()]
+    if not 2 <= len(sections) <= 4:
+        sections = [summary]
+    # Short sections first. Preserve the heading and recent developments
+    # from both ends of any section too long to fit its share.
+    budget = limit - (len(sections) - 1)
+    order = sorted(range(len(sections)), key=lambda i: len(sections[i]))
+    for index, i in enumerate(order):
+        part = sections[i]
+        size = budget // (len(sections) - index)
+        if len(part) > size:
+            keep = max(0, size - 3)
+            head = (keep + 1) // 2
+            sections[i] = part[:head] + "\n…\n" + part[len(part) - (keep - head):]
+        budget -= len(sections[i])
+    return "\n".join(sections)[:limit]
+
+
+def recent_window(history, count=12, budget=2000):
+    """Newest whole records, with at most two recent visual cues."""
+    result = []
+    scenes = 0
+    for line in reversed(history[-count:]):
+        scene = line.scene_description if scenes < 2 else None
+        cost = len(line.jp) + len(line.en) + len(scene or "")
+        if cost > budget:
+            break
+        if cost:
+            result.append(replace(line, scene_description=scene))
+            budget -= cost
+            scenes += bool(scene)
+    return result[::-1]
+
+
 class ContextManager:
     """
     Maintains observed VN source/scene records and their optional translations.
 
-    Works similarly to Claude Code's compact context:
-    - Keeps all recent lines verbatim as multi-turn messages.
-    - When estimated token usage crosses SUMMARIZE_AT_TOKENS, the oldest
-      lines can be summarized into a compact narrative summary.
-    - The summary (plus the most recent MIN_RECENT_LINES lines) is then
-      used as the context for subsequent translations.
-    - This lets the translator preserve character voices, pronouns, and
-      plot context across an entire VN session with no hard cutoff.
+    Retention and prompt size are independent. Save complete recent lines,
+    summarize only eligible batches, and project a bounded view per request.
     """
 
     # Conservative mixed-script estimate for JP/ZH. Unlike English, CJK text
@@ -65,6 +99,7 @@ class ContextManager:
         self._summarize_at_tokens = summarize_at_tokens
         self._min_recent_lines = min_recent_lines
         self._summary_generation = 0
+        self._retry_after_history_size = 0
         self._observation_epoch = 0
         self.history: list[DialogueLine] = []
         self.summary: str | None = None
@@ -84,6 +119,7 @@ class ContextManager:
     def invalidate_observations(self) -> None:
         """Invalidate in-flight work while keeping already committed memory."""
         self._observation_epoch += 1
+        self._retry_after_history_size = 0
         self._summary_generation += 1
         self.current_scene_description = None
 
@@ -169,6 +205,7 @@ class ContextManager:
         """Update thresholds and invalidate work using old retention settings."""
         if (summarize_at_tokens, min_recent_lines) != (self._summarize_at_tokens, self._min_recent_lines):
             self._summary_generation += 1
+            self._retry_after_history_size = 0
             self._summarize_at_tokens, self._min_recent_lines = summarize_at_tokens, min_recent_lines
 
     def pop_last_line_if_matches(self, jp: str) -> bool:
@@ -188,10 +225,24 @@ class ContextManager:
             return True
         return False
 
+    _AUTO_BATCH = 12
+
+    def defer_truncated_summary(self, snapshot: SummarySnapshot) -> None:
+        """Do not spend another long completion on the next individual line."""
+        if snapshot.generation == self._summary_generation:
+            self._retry_after_history_size = len(self.history) + self._AUTO_BATCH
+
     def needs_summarization(self) -> bool:
-        return (
-            self.estimated_tokens >= self._summarize_at_tokens
-            and self._summarizable_count() > 0
+        # The summary and protected tail alone can exceed the threshold forever.
+        # Require enough *eligible* material to justify a full rewrite. A large
+        # prefix may trigger early even if it consists of just one long page.
+        if (len(self.history) < self._retry_after_history_size
+                or self.estimated_tokens < self._summarize_at_tokens):
+            return False
+        count = self._summarizable_count()
+        return count >= self._AUTO_BATCH or (
+            count > 0 and sum(self._estimate_line_tokens(line) for line in self.history[:count])
+            >= self._summarize_at_tokens / 2
         )
 
     def get_messages(self, current_jp: str) -> list[dict]:
@@ -231,14 +282,14 @@ class ContextManager:
         if self.summary:
             messages.append({
                 "role": "user",
-                "content": f"[Context summary of earlier dialogue]\n{self.summary}",
+                "content": f"[Context summary of earlier dialogue]\n{chapter_excerpt(self.summary)}",
             })
             messages.append({
                 "role": "assistant",
                 "content": "我会参考已读剧情，将后续日语翻译为简体中文，不补写未知剧情。",
             })
 
-        for line in history:
+        for line in recent_window(history):
             if line.scene_description:
                 user_content = f"[Scene: {line.scene_description}]\n{line.jp}"
             else:
@@ -302,6 +353,7 @@ class ContextManager:
             (line.scene_description for line in reversed(snapshot.prefix) if line.scene_description),
             self._summary_scene_description)
         self.history = lines_to_keep
+        self._retry_after_history_size = 0
         self._summary_generation += 1
 
         # Recalculate token estimate from scratch

@@ -149,6 +149,21 @@ class GameSettingsTests(unittest.TestCase):
         self.assertEqual(len(load_config().game_title), GAME_TITLE_MAX_LENGTH)
         self.assertEqual(len(load_config().game_notes), GAME_NOTES_MAX_LENGTH)
 
+    def test_per_title_notes_and_terms_do_not_leak(self):
+        self.dialog._terms.setPlainText("栞 → 书签")
+        self.dialog._game_title_edit.setText("其他作品")
+        self.assertFalse(self.dialog._game_notes_edit.toPlainText())
+        self.assertFalse(self.dialog._terms.toPlainText())
+        self.dialog._terms.setPlainText("栞 → 书笺")
+        self.dialog._game_notes_edit.setPlainText("新说明")
+        self.dialog._game_title_edit.setText("原作品")
+        self.assertEqual(self.dialog._terms.toPlainText(), "栞 → 书签")
+        self.assertEqual(self.dialog._game_notes_edit.toPlainText(), "原篇章\n原术语")
+        self.dialog._on_save()
+        cfg = load_config()
+        self.assertEqual(cfg.glossary, "栞 → 书签")
+        self.assertEqual(cfg.profiles["其他作品"], {"notes": "新说明", "terms": "栞 → 书笺"})
+
     def test_both_fields_can_be_cleared(self):
         self.dialog._game_title_edit.setText("   ")
         self.dialog._game_notes_edit.setPlainText("\n  \n")

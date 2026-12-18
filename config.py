@@ -132,12 +132,15 @@ class Config:
     scene_observation_interval: float = 10.0
     game_title: str = ""
     game_notes: str = ""
+    glossary: str = ""
+    profiles: dict = field(default_factory=dict)
+    memory_version: int = 2
     controller_enabled: bool = True
     controller_button: str = "GR"  # Legacy setting, migrated to controller_binding.
     controller_binding: dict = field(default_factory=dict)
-    context_summarize_tokens: int = 10_000
+    context_summarize_tokens: int = 12_000
     context_min_recent_lines: int = 30
-    summary_max_tokens:       int = 5_000
+    summary_max_tokens:       int = 1_500
     line_batch_window_ms:     int = 200
     debounce_ms:              int = 150
 
@@ -158,7 +161,7 @@ class Config:
     overlay: OverlayConfig = field(default_factory=OverlayConfig)
 
 
-def load_config() -> Config:
+def load_config(*, strict: bool = False) -> Config:
     if not os.path.exists(CONFIG_PATH):
         return Config()
     try:
@@ -167,6 +170,13 @@ def load_config() -> Config:
         cfg = Config()
         cfg.game_title = normalize_game_text(data.get("game_title", ""), GAME_TITLE_MAX_LENGTH)
         cfg.game_notes = normalize_game_text(data.get("game_notes", ""), GAME_NOTES_MAX_LENGTH)
+
+        cfg.glossary = normalize_game_text(data.get("glossary"), 32000)
+        if isinstance(data.get("profiles"), dict):
+            cfg.profiles = {name: {key: normalize_game_text(profile.get(key), limit)
+                                   for key, limit in (("notes", GAME_NOTES_MAX_LENGTH), ("terms", 32000))}
+                            for name, profile in data["profiles"].items() if isinstance(profile, dict)}
+        cfg.memory_version = 2 if not data or data.get("memory_version") == 2 else 1
 
         # --- Migration: read legacy single-backend fields ---
         legacy_api_key      = data.get("api_key", "")
@@ -234,17 +244,20 @@ def load_config() -> Config:
             cfg.controller_binding = normalize_binding(data["controller_binding"])
         elif "controller_button" in data:
             cfg.controller_binding = legacy_binding(cfg.controller_button)
-        cfg.context_summarize_tokens  = data.get("context_summarize_tokens", cfg.context_summarize_tokens)
-        cfg.context_min_recent_lines  = data.get("context_min_recent_lines", 30)
-        cfg.summary_max_tokens        = data.get("summary_max_tokens", 5_000)
+        cfg.context_summarize_tokens = _bounded_number(data.get("context_summarize_tokens"), 12000, 1000, 500000)
+        cfg.context_min_recent_lines = _bounded_number(data.get("context_min_recent_lines"), 30, 5, 100)
+        cfg.summary_max_tokens = _bounded_number(data.get("summary_max_tokens"), 1500, 500, 20000)
+        if (cfg.memory_version == 1 and cfg.context_summarize_tokens == 10000
+                and cfg.summary_max_tokens == 5000 and cfg.context_min_recent_lines == 30):
+            cfg.context_summarize_tokens, cfg.summary_max_tokens = 12000, 1500
         cfg.line_batch_window_ms      = data.get("line_batch_window_ms", 200)
         cfg.debounce_ms               = data.get("debounce_ms", 150)
 
         cfg.translator_max_tokens  = data.get("translator_max_tokens", 2048)
         cfg.descriptor_max_tokens  = data.get("descriptor_max_tokens", 2048)
-        cfg.summarizer_max_tokens  = data.get("summarizer_max_tokens", cfg.summarizer_max_tokens)
-        cfg.scene_change_threshold = float(data.get("scene_change_threshold", cfg.scene_change_threshold))
-        cfg.scene_change_cooldown  = float(data.get("scene_change_cooldown", 1.0))
+        cfg.summarizer_max_tokens = _bounded_number(data.get("summarizer_max_tokens"), 8192, 1, 1_000_000)
+        cfg.scene_change_threshold = _bounded_number(data.get("scene_change_threshold"), 5.0, 0., 100.)
+        cfg.scene_change_cooldown = _bounded_number(data.get("scene_change_cooldown"), 1.0, 0., 3600.)
 
         cfg.translator_system_prompt = data.get("translator_system_prompt", "")
         cfg.descriptor_system_prompt = data.get("descriptor_system_prompt", "")
@@ -268,7 +281,9 @@ def load_config() -> Config:
                 en_font_size=ov.get("en_font_size", 13),
             )
         return cfg
-    except Exception:
+    except Exception as exc:
+        if strict:
+            raise ValueError("无法读取配置文件。") from exc
         return Config()
 
 
@@ -277,5 +292,7 @@ def save_config(cfg: Config) -> None:
     data = asdict(cfg)
     data["game_title"] = normalize_game_text(cfg.game_title, GAME_TITLE_MAX_LENGTH)
     data["game_notes"] = normalize_game_text(cfg.game_notes, GAME_NOTES_MAX_LENGTH)
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+    temporary = os.fspath(CONFIG_PATH) + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
+    os.replace(temporary, CONFIG_PATH)

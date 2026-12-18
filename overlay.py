@@ -220,9 +220,9 @@ class BacklogWindow(QWidget):
 
 class ContextViewerWindow(QWidget):
     """
-    Tabbed window showing the full context sent to the translator:
+    Tabbed window showing stored story memory before request budgeting:
     - Summary tab: the compressed story/character reference produced by the summarizer.
-    - History tab: the verbatim JP→EN pairs (with scene descriptions) the LLM receives.
+    - History tab: recent Japanese and Chinese lines with visual cues.
     """
 
     def __init__(self, ov_cfg: OverlayConfig, parent=None) -> None:
@@ -398,7 +398,7 @@ class OverlayWindow(QWidget):
                  clear_context_fn, compact_context_fn,
                  hooker: HookerService,
                  screenshot_service: ScreenshotService,
-                 get_context_fn=None, request_screen_fn=None) -> None:
+                 get_context_fn=None, request_screen_fn=None, translator=None) -> None:
         super().__init__()
         self._cfg = cfg
         self._save_fn = save_fn
@@ -410,6 +410,9 @@ class OverlayWindow(QWidget):
         self._screenshot_service = screenshot_service
         self._get_context_fn = get_context_fn or (lambda: (None, []))
         self._request_screen_fn = request_screen_fn or (lambda: None)
+        self._translator = translator
+        self._voice_window = None
+        self._usage_window = None
         self._drag_pos: QPoint | None = None
         self._backlog: list[tuple[str, str]] = []
         self._backlog_win: BacklogWindow | None = None
@@ -494,7 +497,11 @@ class OverlayWindow(QWidget):
         self._subtitle_layout.addWidget(self._jp_label)
 
         # English translation — larger, bright
-        self._en_label = QLabel("先选择游戏或模拟器窗口，后台会开始观察并预译。\n手动模式按 Ctrl+Alt+T 显示中文；模式可在顶栏或设置中切换。")
+        self._en_label = QLabel(
+            "先选择游戏或模拟器窗口。开启观察会在后台预译，暂停时按 Ctrl+Alt+T 才识屏。\n"
+            "没有文字的对白可用下方「语音字幕」。"
+        )
+        self._en_label.setTextFormat(Qt.TextFormat.PlainText)
         r, g, b, a = self._cfg.overlay.en_color
         self._en_label.setStyleSheet(
             f"color: rgba({r},{g},{b},{a}); "
@@ -634,6 +641,18 @@ class OverlayWindow(QWidget):
         self._status_layout.addWidget(self._scene_diff_label)
         self._status_layout.addWidget(self._summ_label)
         self._status_layout.addWidget(self._observation_status_label, 1)
+        for caption, slot in (("语音字幕", self._open_voice), ("用量", self._open_usage)):
+            button = QPushButton(caption, self)
+            button.setFixedHeight(19)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setStyleSheet(
+                "QPushButton { background: rgba(100,135,200,42); color: #bfd9ff;"
+                "font-size: 11px; border: none; padding: 1px 7px; border-radius: 4px; }"
+                "QPushButton:hover { background: #3d5981; color: white; }"
+            )
+            button.clicked.connect(slot)
+            button.setEnabled(self._translator is not None)
+            self._status_layout.addWidget(button)
         self._status_layout.addWidget(grip)
         self.update_observation_controls()
 
@@ -673,6 +692,27 @@ class OverlayWindow(QWidget):
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+
+    def _open_voice(self):
+        if self._voice_window is None:
+            from voice_window import VoiceWindow
+            self._voice_window = VoiceWindow(self._translator)
+        self._voice_window.showNormal()
+        self._voice_window.raise_()
+
+    def stop_voice(self, shutdown=False):
+        if self._voice_window is not None:
+            if shutdown:
+                self._voice_window.shutdown()
+            else:
+                self._voice_window.stop()
+
+    def _open_usage(self):
+        if self._usage_window is None:
+            from usage_window import UsageWindow
+            self._usage_window = UsageWindow(self._translator.usage)
+        self._usage_window.showNormal()
+        self._usage_window.raise_()
 
     def update_game_title(self) -> None:
         title = self._cfg.game_title.strip()
@@ -929,7 +969,7 @@ class OverlayWindow(QWidget):
     def _save_context(self) -> None:
         os.makedirs(self._CONTEXT_DIR, exist_ok=True)
         path, _ = QFileDialog.getSaveFileName(
-            self, "Save context", self._CONTEXT_DIR, "JSON files (*.json)"
+            self, "导出剧情记忆", self._CONTEXT_DIR, "JSON files (*.json)"
         )
         if path:
             self._save_context_fn(path)
@@ -937,23 +977,27 @@ class OverlayWindow(QWidget):
     def _load_context(self) -> None:
         os.makedirs(self._CONTEXT_DIR, exist_ok=True)
         path, _ = QFileDialog.getOpenFileName(
-            self, "Load context", self._CONTEXT_DIR, "JSON files (*.json)"
+            self, "载入剧情记忆", self._CONTEXT_DIR, "JSON files (*.json)"
         )
         if path:
-            self._load_context_fn(path)
+            if self._load_context_fn(path) is False:
+                return
             self.hide_retry_button()
             summary, history = self._get_context_fn()
             self.update_context(summary, history)
 
     def _on_clear_context(self) -> None:
         self._clear_context_fn()
+
+    def reset_story_display(self):
         self.hide_retry_button()
         self._backlog.clear()
         if self._backlog_win is not None:
             self._backlog_win.close()
             self._backlog_win = None
         self._jp_label.clear()
-        self._en_label.setText("剧情记忆已清空，请读取当前存档的画面。")
+        self._en_label.setText("已切换剧情记忆，请读取当前存档的画面。" if self._screenshot_service.is_attached
+                               else "已切换剧情记忆，请选择当前游戏窗口。")
         self.update_context(None, [])
 
     def _attach_process(self) -> None:

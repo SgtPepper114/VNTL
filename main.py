@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-import json
+import hashlib
 import logging
 import time
 import os
@@ -12,6 +12,11 @@ from pathlib import Path
 from runtime_bootstrap import preload_windows_runtime
 
 preload_windows_runtime()
+
+# Keep the local ASR runtime in its own process, independent of Qt and OCR.
+if __name__ == "__main__" and sys.argv[1:2] == ["--voice-worker"]:
+    from voice_worker import main as run_voice
+    raise SystemExit(run_voice(sys.argv[2:]))
 
 from PyQt6.QtCore import QLockFile
 from PyQt6.QtWidgets import QApplication, QMessageBox
@@ -27,12 +32,12 @@ from controller import ControllerService
 from controller_binding import binding_label
 from fonts import initialize_fonts
 from screenshot_service import ScreenshotService
+from story_library import StoryLibrary, save_context_file
 from summary_worker import BackgroundSummarizer
 from observation_service import ObservationService
 
 DATA_DIR = Path.home() / ".config" / "vntl"
 AUTOSAVE_PATH = DATA_DIR / "contexts" / "自动保存.json"
-LEGACY_AUTOSAVE_PATH = DATA_DIR / "contexts" / "黄昏症候群_自动保存.json"
 logger = logging.getLogger("vntl")
 
 
@@ -42,15 +47,6 @@ def _setup_logging() -> None:
                                   backupCount=2, encoding="utf-8")
     handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
     logging.basicConfig(level=logging.INFO, handlers=[handler])
-
-
-def save_context_file(context: ContextManager, path: str | Path) -> None:
-    """Atomic save so interruption cannot leave a half-written story memory."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(context.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
-    temporary.replace(path)
 
 
 def check_provider_key(cfg, role: str) -> None:
@@ -106,9 +102,12 @@ async def capture_observation(screenshots: ScreenshotService, overlay: OverlayWi
     return await asyncio.to_thread(screenshots.capture_frame)
 
 
-def make_summary_worker(translator, overlay, cfg, context):
+def make_summary_worker(translator, overlay, cfg, context, autosave=None):
     def on_committed():
-        save_context_file(context, AUTOSAVE_PATH)
+        if autosave is None:
+            save_context_file(context, AUTOSAVE_PATH)
+        else:
+            autosave()
         overlay.update_context(context.summary, context.history)
 
     return BackgroundSummarizer(
@@ -118,19 +117,23 @@ def make_summary_worker(translator, overlay, cfg, context):
 
 
 async def input_loop(translator, overlay, hooker, screenshots, cfg, context, requests,
-                     summaries=None, observer=None):
+                     summaries=None, observer=None, autosave=None):
     owns_worker = summaries is None
-    summaries = summaries or make_summary_worker(translator, overlay, cfg, context)
+    summaries = summaries or make_summary_worker(translator, overlay, cfg, context, autosave)
+    if autosave is None:
+        def autosave():
+            save_context_file(context, AUTOSAVE_PATH)
     try:
         summaries.request()  # Loaded memory may already meet the token threshold.
-        await _process_inputs(translator, overlay, hooker, screenshots, cfg, context, requests, summaries, observer)
+        await _process_inputs(translator, overlay, hooker, screenshots, cfg, context, requests, summaries, observer, autosave)
     finally:
         if owns_worker:
             await summaries.aclose()
 
 
-async def _process_inputs(translator, overlay, hooker, screenshots, cfg, context, requests, summaries, observer=None):
+async def _process_inputs(translator, overlay, hooker, screenshots, cfg, context, requests, summaries, observer, autosave):
     clipboard = QApplication.clipboard()
+    cached_screen = None
     last_clipboard = clipboard.text().strip()
     while True:
         command, text = "", ""
@@ -139,8 +142,11 @@ async def _process_inputs(translator, overlay, hooker, screenshots, cfg, context
         except asyncio.QueueEmpty:
             if hooker.is_attached:
                 try:
+                    hook_epoch = context.epoch
                     text = hooker.text_queue.get_nowait()
                     await asyncio.sleep(cfg.line_batch_window_ms / 1000)
+                    if hook_epoch != context.epoch:
+                        continue
                     items = [text]
                     while not hooker.text_queue.empty():
                         items.append(hooker.text_queue.get_nowait())
@@ -188,6 +194,16 @@ async def _process_inputs(translator, overlay, hooker, screenshots, cfg, context
                 if not operation_current():
                     continue
                 overlay.show()
+                # An exact repeat can reuse the last committed result. A retry,
+                # new target, changed settings or reloaded route must bypass it.
+                screen_key = (operation_epoch, operation_target, hashlib.sha256(image.encode()).digest())
+                last = context.history[-1] if context.history else None
+                if last and last.en and cached_screen == (screen_key, last.observation_id, last.revision):
+                    logger.info("Screen cache hit")
+                    overlay.update_text(last.jp, last.en, replace_last=True)
+                    overlay.show_retry_button(lambda t=last.jp: enqueue(requests, "retry", t))
+                    continue
+                cached_screen = None
                 overlay.show_loading("正在识别日文与画面…")
                 logger.info("Translation stage: read_screen")
                 text, scene = await translator.read_screen(image)
@@ -227,7 +243,12 @@ async def _process_inputs(translator, overlay, hooker, screenshots, cfg, context
                 observer.external_display()
             overlay.update_text(text, translated, replace_last=replaced)
             overlay.update_context(context.summary, context.history)
-            save_context_file(context, AUTOSAVE_PATH)
+            autosave()
+            if command == "screen" and context.history:
+                last = context.history[-1]
+                cached_screen = (screen_key, last.observation_id, last.revision)
+            else:
+                cached_screen = None
             overlay.show_retry_button(lambda t=text: enqueue(requests, "retry", t))
             summaries.request()
         except Exception as exc:
@@ -265,7 +286,12 @@ async def main() -> None:
     if not instance_lock.tryLock(0):
         QMessageBox.information(None, "VNTL 已启动", "程序已经在运行。可按 Ctrl+Alt+H 显示浮窗。")
         return
-    cfg = load_config()
+    try:
+        cfg = load_config(strict=True)
+    except ValueError:
+        QMessageBox.warning(None, "无法读取 VNTL 设置", "请检查配置文件 config.json。为保留原设置，本次已停止启动。")
+        instance_lock.unlock()
+        return
     initialize_fonts(app, cfg)
     for provider, env_name in [("anthropic", "ANTHROPIC_API_KEY"), ("openai", "OPENAI_API_KEY"),
                                ("google", "GOOGLE_API_KEY"), ("deepseek", "DEEPSEEK_API_KEY")]:
@@ -275,12 +301,13 @@ async def main() -> None:
         cfg.google_api_key = os.environ.get("GEMINI_API_KEY", "")
 
     context = ContextManager(cfg.context_summarize_tokens, cfg.context_min_recent_lines)
-    restore_path = AUTOSAVE_PATH if AUTOSAVE_PATH.exists() else LEGACY_AUTOSAVE_PATH
-    if restore_path.exists():
-        try:
-            context.load_from_dict(json.loads(restore_path.read_text(encoding="utf-8")))
-        except (ValueError, KeyError, TypeError, OSError):
-            logger.warning("Could not load autosaved context; starting a new session.")
+    try:
+        stories = StoryLibrary(context, cfg, AUTOSAVE_PATH.parent)
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        logger.error("Failed to open story library: %s", type(exc).__name__)
+        QMessageBox.warning(None, "无法载入剧情记忆", "请检查配置目录中的记忆文件。为保留原存档，这次没有启动翻译。")
+        instance_lock.unlock()
+        return
     translator = Translator(cfg, context)
     requests = asyncio.Queue(maxsize=1)
     hooker = HookerService()
@@ -302,8 +329,34 @@ async def main() -> None:
             logger.info("Controller translation requested: %s", binding_label(cfg.controller_binding))
             request_screen()
 
+    def reset_route():
+        overlay.stop_voice()
+        clear_requests(requests)
+        clear_requests(hooker.text_queue)
+        observer.reset()
+        overlay.reset_story_display()
+        overlay.update_context(context.summary, context.history)
+
     def on_save(updated):
         summaries.cancel()
+        if stories.title != updated.game_title:
+            try:
+                stories.switch(updated.game_title)
+            except (ValueError, KeyError, TypeError, OSError) as exc:
+                logger.warning("Unable to switch story: %s", type(exc).__name__)
+                updated.game_title = stories.title
+                previous = updated.profiles.get(stories.title, {})
+                updated.game_notes = previous.get("notes", "")
+                updated.glossary = previous.get("terms", "")
+                overlay.show_error_text("", "无法切换游戏，请检查目标记忆文件。已保留原作品。")
+            else:
+                # Do not let an old game's window or text stream populate the new title.
+                screenshots.set_pid(None)
+                hooker.set_enabled_streams([])
+                if hooker.is_attached:
+                    hooker.detach()
+                reset_route()
+                overlay.set_observation_status("等待选择游戏窗口")
         save_config(updated)
         translator.rebuild_clients()
         context.update_thresholds(updated.context_summarize_tokens, updated.context_min_recent_lines)
@@ -314,31 +367,33 @@ async def main() -> None:
         observer.configure()
         summaries.request()
 
-    def load_context(path):
-        summaries.cancel()
-        context.load_from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
-        observer.reset()
-        clear_requests(requests)
-        save_context_file(context, AUTOSAVE_PATH)
-        summaries.request()
+    def export_context(path):
+        try:
+            stories.export(path)
+        except (ValueError, OSError):
+            overlay.show_error_text("", "导出失败，请选择「作品」自动存档目录以外的可写位置。")
 
-    def clear_context():
+    def load_context(path=None):
+        try:
+            stories.replace(path)
+        except (ValueError, KeyError, TypeError, OSError):
+            overlay.show_error_text("", "操作失败，已保留当前记忆。切换作品请使用游戏设置。")
+            return False
         summaries.cancel()
-        context.clear()
-        observer.reset()
-        clear_requests(requests)
-        save_context_file(context, AUTOSAVE_PATH)
+        reset_route()
+        summaries.request()
+        return True
 
     overlay = OverlayWindow(
-        cfg, on_save, lambda path: save_context_file(context, path), load_context,
-        clear_context, lambda: enqueue(requests, "compact"), hooker, screenshots,
+        cfg, on_save, export_context, load_context,
+        load_context, lambda: enqueue(requests, "compact"), hooker, screenshots,
         get_context_fn=lambda: (context.summary, context.history),
-        request_screen_fn=request_screen,
+        request_screen_fn=request_screen, translator=translator,
     )
-    summaries = make_summary_worker(translator, overlay, cfg, context)
+    summaries = make_summary_worker(translator, overlay, cfg, context, stories.save)
 
     def memory_changed():
-        save_context_file(context, AUTOSAVE_PATH)
+        stories.save()
         overlay.update_context(context.summary, context.history)
         summaries.request()
 
@@ -361,7 +416,8 @@ async def main() -> None:
         observer.reset()
         clear_requests(requests)
         summaries.cancel()
-        summaries.request()
+        if screenshots.is_attached:
+            summaries.request()
 
     screenshots.on_target_changed = target_changed
     overlay.update_context(context.summary, context.history)
@@ -375,11 +431,12 @@ async def main() -> None:
         overlay.show_error_text("", "快捷键被占用：" + "、".join(hotkeys.failed) + "。可使用浮窗按钮。")
 
     def on_exit():
+        overlay.stop_voice(shutdown=True)
         observer.stop()
         summaries.stop()
         overlay.save_geometry_to_config()
         save_config(cfg)
-        save_context_file(context, AUTOSAVE_PATH)
+        stories.save()
         hotkeys.close()
         controller.close()
         hooker.detach()
@@ -389,7 +446,7 @@ async def main() -> None:
     logger.info("VNTL 日译中启动，模型 %s/%s", cfg.translator_provider, cfg.translator_model)
     try:
         observer.start()
-        await input_loop(translator, overlay, hooker, screenshots, cfg, context, requests, summaries, observer)
+        await input_loop(translator, overlay, hooker, screenshots, cfg, context, requests, summaries, observer, stories.save)
     finally:
         await observer.aclose()
         await summaries.aclose()
