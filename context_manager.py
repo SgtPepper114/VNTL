@@ -164,6 +164,20 @@ class ContextManager:
         self._recalculate_tokens()
         return True
 
+    def commit_manual(self, jp, zh, scene, previous=None):
+        """Commit a completed screen request after the caller checks its epoch."""
+        if previous is not None:
+            if not self.commit_translation(*previous, zh):
+                return False
+            if scene:
+                self.attach_scene(*previous, scene)
+        else:
+            line = self.observe(jp, scene)
+            self.commit_translation(line.observation_id, line.revision, zh)
+        if self.current_scene_description == scene:
+            self.current_scene_description = None
+        return True
+
     def attach_scene(self, observation_id: str, revision: int, scene: str) -> bool:
         line = self.get_observation(observation_id, revision)
         if line is None or not isinstance(scene, str) or not scene.strip():

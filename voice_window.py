@@ -44,18 +44,31 @@ def as_srt(cues: list[Cue], bilingual: bool) -> str:
     return "".join(blocks)
 
 
-def worker_command(source: str | None) -> tuple[str, list[str]]:
+Target = tuple[int, int]  # PID plus creation FILETIME. Never trust a recycled PID.
+
+
+def worker_command(source: str | None, target: Target | None = None) -> tuple[str, list[str]]:
     entry = "--voice-worker" if getattr(sys, "frozen", False) else str(Path(__file__).with_name("voice_worker.py"))
-    return sys.executable, [entry, *(["--file", source] if source else ["--live"])]
+    if source is not None:
+        args = ["--file", source]
+    elif target is not None:
+        args = ["--process", str(target[0]), str(target[1])]
+    else:
+        args = ["--live"]
+    return sys.executable, [entry, *args]
 
 
 class VoiceWindow(QWidget):
     """One isolated ASR child, one serial translation queue, one exportable session."""
 
-    def __init__(self, translator):
+    def __init__(self, translator, get_target=None):
         super().__init__(None, Qt.WindowType.Window | Qt.WindowType.WindowStaysOnTopHint)
         self.setWindowTitle("语音字幕 · VNTL")
         self._translator = translator
+        self._get_target = get_target or (lambda: None)
+        self._selected_target = self._read_target()
+        self._target: Target | None = None
+        self._next_target: Target | None = None
         self._process: QProcess | None = None
         self._stop_timer = QTimer(self)
         self._stop_timer.setSingleShot(True)
@@ -64,6 +77,7 @@ class VoiceWindow(QWidget):
         self._failed = False
         self._done = False
         self._buffer = bytearray()
+        self._gpu_loading = False
         self._source: str | None = None
         self._cues: list[Cue] = []
         self._pending: deque[int] = deque()
@@ -116,7 +130,13 @@ class VoiceWindow(QWidget):
             widget.setCursor(Qt.CursorShape.PointingHandCursor)
             return widget
 
-        self._live = button("听写系统声音", lambda: self._request(None))
+        self._scope = QComboBox()
+        self._scope.addItem("所选应用", "app")
+        self._scope.addItem("系统全部声音", "system")
+        self._scope.setToolTip("仅所选进程及其子进程，或手动选择默认设备的全部声音。")
+        self._scope.currentIndexChanged.connect(self._scope_changed)
+        self._scope_tag = QLabel()
+        self._live = button("开始听写", lambda: self._request(None))
         self._live.setObjectName("live")
         self._file = button("导入音视频…", self._choose_file)
         self._stop = button("停止", self._stop_clicked)
@@ -129,9 +149,11 @@ class VoiceWindow(QWidget):
         self._state.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._state.setWordWrap(True)
         top = QHBoxLayout()
+        top.addWidget(self._scope)
         top.addWidget(self._live)
         top.addWidget(self._file)
         top.addWidget(self._stop)
+        top.addWidget(self._scope_tag)
         top.addWidget(self._state, 1)
         top.addWidget(self._compact)
         layout.addLayout(top)
@@ -148,15 +170,24 @@ class VoiceWindow(QWidget):
         self._limit.setToolTip("每轮最多请求此数量的中文翻译。到达上限后仍保留日文。")
         self._fill = button("补译缺失", self._fill_missing)
         self._fill.setToolTip("另开一批翻译请求，按上限从头补齐尚无中文的字幕。")
+        self._model = QComboBox()
+        from whisper_local import available
+        if available():
+            self._model.addItem("Whisper 混合 · GPU", "whisper")
+        self._model.addItem("ReazonSpeech · CPU", "reazon")
+        self._model.addItem("SenseVoice · CPU", "sensevoice")
+        self._model.setToolTip("Whisper Turbo 使用 NVIDIA 显卡识别较长片段，短句用 ReazonSpeech。"
+                               "显存不足或游戏受影响时可选 CPU。")
+        self._model.currentIndexChanged.connect(self._refresh)
+        opts.addWidget(self._model)
         opts.addWidget(self._translate)
         opts.addStretch()
         opts.addWidget(QLabel("每批上限"))
         opts.addWidget(self._limit)
         opts.addWidget(self._fill)
         layout.addWidget(self._options)
-        self._hint = QLabel("听写默认播放设备的全部声音，不使用麦克风。首次下载约 164 MB 模型。\n"
-                            "语音在本机识别，勾选翻译后会将识别文本及上下文发送到翻译模型。")
-        self._privacy = self._hint.text()
+        self._hint = QLabel()
+        self._privacy = "语音留在本机，不使用麦克风。勾选翻译后，识别文本和上下文会发给翻译模型。"
         self._hint.setObjectName("hint")
         self._hint.setWordWrap(True)
         layout.addWidget(self._hint)
@@ -221,7 +252,7 @@ class VoiceWindow(QWidget):
     def _toggle_compact(self, compact):
         if compact:
             self._full_size = self.size()
-        for widget in (self._live, self._file, self._options, self._hint, self._history, self._bottom):
+        for widget in (self._scope, self._live, self._file, self._options, self._hint, self._history, self._bottom):
             widget.setVisible(not compact)
         self._compact.setText("展开" if compact else "精简")
         self.layout().activate()
@@ -234,6 +265,39 @@ class VoiceWindow(QWidget):
         self._state.setText(text)
         self._state.setToolTip(text)
 
+    def _read_target(self) -> Target | None:
+        try:
+            value = self._get_target()
+        except Exception as exc:
+            logger.warning("Cannot identify selected audio process (%s)", type(exc).__name__)
+            return None
+        if (isinstance(value, tuple) and len(value) == 2
+                and all(type(x) is int and x > 0 for x in value)):
+            return value
+        return None
+
+    def _scope_changed(self):
+        # An opt-in for one app must not turn into paid system-wide transcription.
+        self._translate.setChecked(False)
+        self._selected_target = self._read_target()
+        self._refresh()
+
+    def target_changed(self):
+        """Called by the overlay. A pending or active app session cannot transfer."""
+        previous = self._selected_target
+        self._selected_target = self._read_target()
+        if (previous != self._selected_target and self._scope.currentData() == "app"
+                and not (self._source is not None and (self._process or self._task))):
+            self._translate.setChecked(False)
+        if self._next_target is not None:
+            self._cancel_new()
+            self._status("应用已切换，请重新开始听写。")
+        if self._target is not None and self._target != self._selected_target:
+            self._can_fill = False
+            if self._process is not None or self._task is not None:
+                self._stop_clicked()
+        self._refresh()
+
     def _refresh(self):
         active = self._process is not None or self._task is not None
         blocked = active or not self._confirm.isHidden()
@@ -241,8 +305,24 @@ class VoiceWindow(QWidget):
         triggers = QAbstractItemView.EditTrigger
         self._history.setEditTriggers((triggers.DoubleClicked | triggers.EditKeyPressed)
                                       if editing else triggers.NoEditTriggers)
-        self._hint.setText(self._privacy + ("\n" + self._edit_help if editing else ""))
-        self._live.setEnabled(not blocked)
+        app_mode = self._scope.currentData() == "app"
+        self._scope.setEnabled(not blocked)
+        self._model.setEnabled(not blocked)
+        self._live.setEnabled(not blocked and (not app_mode or self._selected_target is not None))
+        if active and self._source is not None:
+            tag, info = "文件音轨", "仅识别所导入文件的音轨，不采集播放设备。"
+        elif (self._target is not None if active else app_mode):
+            target = self._target if active else self._selected_target
+            tag = f"应用 PID {target[0]}" if target else "未选应用"
+            info = ("只听写所选应用及其子进程的声音。切换游戏窗口后请重新开始听写。"
+                    if target else "请先在主浮窗点「选择游戏窗口」，再开始听写。也可直接导入音视频文件。")
+        else:
+            tag, info = "全部系统声音", "将听写默认播放设备的全部声音，包括其他应用的通话和通知。"
+        self._scope_tag.setText(tag)
+        self._scope_tag.setStyleSheet("color:#ffbf88" if tag == "全部系统声音" else "color:#b2c6ed")
+        model_note = ("长句用显卡，短句用 CPU。" if self._model.currentData() == "whisper"
+                      else "首次下载约 164–170 MB。")
+        self._hint.setText(info + "\n" + model_note + self._privacy + ("\n" + self._edit_help if editing else ""))
         self._file.setEnabled(not blocked)
         self._stop.setEnabled(active and not self._stopping)
         self._compact.setEnabled(self._confirm.isHidden())
@@ -260,27 +340,45 @@ class VoiceWindow(QWidget):
             self._request(name)
 
     def _request(self, source):
-        if self._process or self._task:
+        if self._process or self._task or not self._confirm.isHidden():
             return
+        target = None
+        if source is None and self._scope.currentData() == "app":
+            target = self._read_target()
+            if target is None or target != self._selected_target:
+                self.target_changed()
+                self._status("请确认主浮窗的游戏窗口后重试。")
+                return
         if self._dirty:
             self._next_source = source
+            self._next_target = target
             self._confirm.show()
             self._refresh()
         else:
-            self._start(source)
+            self._start(source, target)
 
     def _cancel_new(self):
         self._next_source = None
+        self._next_target = None
         self._confirm.hide()
         self._refresh()
 
     def _replace(self):
-        source = self._next_source
+        if self._confirm.isHidden():
+            return
+        source, target = self._next_source, self._next_target
         self._cancel_new()
-        self._start(source)
+        self._start(source, target)
 
-    def _start(self, source):
+    def _start(self, source, target):
+        if source is None and self._scope.currentData() != "system":
+            if target is None or target != self._read_target():
+                self.target_changed()
+                self._status("应用已变化，请重新确认游戏窗口。")
+                return
+        self._target = target
         self._source = source
+        self._gpu_loading = False
         self._cues.clear()
         self._history.setRowCount(0)
         self._translated = 0
@@ -298,7 +396,10 @@ class VoiceWindow(QWidget):
         proc.finished.connect(lambda code, status: self._finished(proc, code))
         proc.errorOccurred.connect(lambda error: self._process_error(proc, error))
         self._refresh()
-        proc.start(*worker_command(source))
+        program, arguments = worker_command(source, target)
+        if self._model.currentData() != "reazon":
+            arguments[1:1] = ["--model", self._model.currentData()]
+        proc.start(program, arguments)
 
     def _process_error(self, proc, error):
         if proc is self._process and error == QProcess.ProcessError.FailedToStart:
@@ -337,6 +438,7 @@ class VoiceWindow(QWidget):
             self._failed = True
             self._status(text)
         elif kind == "status":
+            self._gpu_loading = event.get("stage") == "gpu_init"
             if not self._stopping:
                 self._status(text)
         elif kind == "cue":
@@ -354,7 +456,20 @@ class VoiceWindow(QWidget):
         self._stop_timer.stop()
         self._read(proc, final=True)
         self._process = None
+        if self._target is not None:
+            self._selected_target = self._read_target()
         proc.deleteLater()
+        # Native CUDA initialization can terminate the worker before it can
+        # send an error. Only retry before opening an audio source, once, with
+        # the exact same file or confirmed process identity and the CPU model.
+        if (self._gpu_loading and code and not self._stopping and self._can_fill
+                and not self._cues and self._model.currentData() == "whisper"
+                and (self._source is not None or self._target == self._selected_target
+                     or (self._target is None and self._scope.currentData() == "system"))):
+            self._model.setCurrentIndex(self._model.findData("reazon"))
+            self._start(self._source, self._target)
+            self._status("显卡初始化失败，已切换到 ReazonSpeech。")
+            return
         if not self._failed:
             if self._stopping:
                 self._status("已停止")
@@ -468,23 +583,42 @@ class VoiceWindow(QWidget):
         # let that late coroutine release the newer session's task handle.
         try:
             while self._pending and self._remaining > 0 and self._generation == generation:
+                batch = getattr(self._translator, "caption_batch_size", 1)
+                # Never add batching latency to live captions. Imported files
+                # and explicit backfills can share one request for adjacent cues.
+                if type(batch) is not int or (self._source is None and self._process):
+                    batch = 1
+                if batch > 1 and self._process and len(self._pending) < batch:
+                    await asyncio.sleep(.25)
+                    if generation != self._generation or not self._pending:
+                        return
                 i = self._pending.popleft()
-                cue = self._cues[i]
+                indices = [i]
+                while (self._pending and len(indices) < min(batch, self._remaining)
+                       and self._pending[0] == indices[-1] + 1):
+                    indices.append(self._pending.popleft())
                 recent = [(c.jp, c.zh) for c in self._cues[max(i - 3, 0):i] if c.zh]
-                self._remaining -= 1
-                zh = await self._translator.translate_caption(cue.jp, recent, game=self._source is None)
+                self._remaining -= len(indices)
+                game = self._target is not None
+                if len(indices) == 1:
+                    translated = [await self._translator.translate_caption(self._cues[i].jp, recent, game=game)]
+                else:
+                    translated = await self._translator.translate_captions(
+                        [self._cues[j].jp for j in indices], recent, game=game)
                 if self._generation != generation:
                     return
-                if not zh.strip():
+                if len(translated) != len(indices) or any(not text.strip() for text in translated):
                     raise ValueError("empty translation")
-                cue.zh = zh.strip()
-                self._translated += 1
-                self._dirty = True
                 with QSignalBlocker(self._history):
-                    self._history.item(i, 2).setText(cue.zh)
-                self._history.resizeRowToContents(i)
-                if i == len(self._cues) - 1:
-                    self._display(cue.jp, cue.zh)
+                    for row, text in zip(indices, translated):
+                        cue = self._cues[row]
+                        cue.zh = text.strip()
+                        self._translated += 1
+                        self._dirty = True
+                        self._history.item(row, 2).setText(cue.zh)
+                        self._history.resizeRowToContents(row)
+                        if row == len(self._cues) - 1:
+                            self._display(cue.jp, cue.zh)
                 self._refresh()
                 if self._pending:
                     await asyncio.sleep(0.1)
@@ -554,6 +688,7 @@ class VoiceWindow(QWidget):
     def closeEvent(self, event):
         self._cancel_new()
         self._stop_clicked()
+        self._scope.setCurrentIndex(0)
         super().closeEvent(event)
 
     def _save(self):

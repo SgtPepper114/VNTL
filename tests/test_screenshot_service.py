@@ -15,6 +15,10 @@ from screenshot_service import ScreenshotService
 class ScreenshotServiceTests(unittest.TestCase):
     def setUp(self):
         self.service = ScreenshotService()
+        if module.sys.platform == "win32":
+            self.resolve = self.enterContext(patch.object(module, "process_target", return_value=(123, 77)))
+            self.native = self.enterContext(patch.object(module, "_user32"))
+            self.native.GetWindowThreadProcessId.side_effect = lambda hwnd, owner: setattr(owner._obj, "value", 123)
         self.service.set_pid(123)
         for name, value in (
             ("_AVAILABLE", True),
@@ -62,6 +66,27 @@ class ScreenshotServiceTests(unittest.TestCase):
             self.service.capture_for_text()
         self.assertIsNone(self.service.capture(force=True))
         self.mss_factory.assert_not_called()
+
+    @unittest.skipUnless(module.sys.platform == "win32", "Windows process identity")
+    def test_recycled_identity_before_and_during_capture(self):
+        self.resolve.return_value = (123, 78)
+        self.assert_capture_rejected("原游戏进程")
+        self.fake_frame()
+        self.resolve.side_effect = [(123, 77), (123, 78)]
+        with self.assertRaisesRegex(RuntimeError, "原游戏进程"):
+            self.service.capture_for_text()
+        self.grab.assert_called_once()
+
+    @unittest.skipUnless(module.sys.platform == "win32", "Windows pixel visibility")
+    def test_manual_capture_refuses_an_overlapping_unrelated_application(self):
+        def identify(hwnd, owner):
+            owner._obj.value = 123 if hwnd == 456 else 321
+            return 1
+
+        self.native.GetWindowThreadProcessId.side_effect = identify
+        self.native.GetForegroundWindow.return_value = 678
+        self.native.WindowFromPoint.return_value = 678
+        self.assert_capture_rejected("其他应用")
 
     def test_unselected_target_never_reads_desktop(self):
         self.service.set_pid(None)

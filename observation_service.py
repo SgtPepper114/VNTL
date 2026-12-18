@@ -174,10 +174,15 @@ class ObservationService:
         task.add_done_callback(self._tasks.discard)
         return task
 
+    async def inspect_manual(self, jpeg, previous):
+        from manual_reader import inspect_frame
+        return await asyncio.get_running_loop().run_in_executor(
+            self._executor, inspect_frame, self.reader, jpeg, previous)
+
     def configure(self):
         # Mode switches and appearance edits reuse a ready translation. Model,
         # game, crop and prompt changes require fresh observations.
-        fields = ("observation_enabled", "auto_game_viewport", "ocr_stable_ms", "ocr_region_top_percent", "ocr_region_bottom_percent",
+        fields = ("observation_enabled", "manual_reader", "auto_game_viewport", "ocr_stable_ms", "ocr_region_top_percent", "ocr_region_bottom_percent",
                   "game_title", "game_notes", "glossary", "translator_provider", "translator_model",
                   "translator_system_prompt", "descriptor_provider", "descriptor_model",
                   "descriptor_system_prompt", "translator_max_tokens", "descriptor_max_tokens",

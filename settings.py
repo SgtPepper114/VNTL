@@ -803,6 +803,15 @@ class SettingsDialog(QDialog):
         observation_note.setWordWrap(True)
         observation_note.setStyleSheet("color: #aaaacc; font-size: 11px;")
         parent.addWidget(observation_note)
+        self._manual_reader = QComboBox()
+        self._manual_reader.addItem("按键识屏 · 智能（静态画面优先本地识字）", "smart")
+        self._manual_reader.addItem("按键识屏 · 每页视觉识字和翻译合并", "vision")
+        self._manual_reader.addItem("按键识屏 · 分步识字再翻译", "separate")
+        self._manual_reader.setCurrentIndex(max(0, self._manual_reader.findData(self._cfg.manual_reader)))
+        self._manual_reader.setToolTip(
+            "暂停观察后生效。相同 DeepSeek 模型和默认提示词支持合并请求，其余配置使用分步识屏。"
+            "智能模式仅在画面背景不变、两次本地识字一致时省略新截图。")
+        parent.addWidget(self._manual_reader)
         parent.addWidget(_separator())
 
         def add_spin(label, attr, minimum, maximum, value, suffix, step):
@@ -1358,6 +1367,7 @@ class SettingsDialog(QDialog):
         self._cfg.observation_enabled = self._observation_enabled_check.isChecked()
         self._cfg.auto_game_viewport = self._auto_game_viewport_check.isChecked()
         self._cfg.translation_mode = self._translation_mode_combo.currentData()
+        self._cfg.manual_reader = self._manual_reader.currentData()
         self._cfg.ocr_stable_ms = self._ocr_stable_spin.value()
         self._cfg.ocr_poll_ms = self._ocr_poll_spin.value()
         self._cfg.ocr_region_top_percent = self._ocr_region_top_spin.value()

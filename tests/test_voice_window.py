@@ -29,6 +29,8 @@ class SubtitleTests(unittest.TestCase):
         name = "日本語 映像１.mp4"
         with patch.object(sys, "frozen", True, create=True):
             self.assertEqual(worker_command(None), (sys.executable, ["--voice-worker", "--live"]))
+            self.assertEqual(worker_command(None, (999, 123456789012345678)),
+                             (sys.executable, ["--voice-worker", "--process", "999", "123456789012345678"]))
         program, args = worker_command(name)
         self.assertEqual(program, sys.executable)
         self.assertTrue(Path(args[0]).is_absolute())
@@ -44,7 +46,9 @@ class VoiceWindowTests(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
         self.model = Mock(translate_caption=AsyncMock(return_value="你好"))
-        self.win = VoiceWindow(self.model)
+        self.target = Mock(return_value=(1245, 123456789012345678))
+        self.enterContext(patch("whisper_local.available", return_value=False))
+        self.win = VoiceWindow(self.model, self.target)
         self.win.show()
         self.app.processEvents()
 
@@ -53,6 +57,129 @@ class VoiceWindowTests(unittest.IsolatedAsyncioTestCase):
         self.win.close()
         self.win.deleteLater()
         self.app.processEvents()
+
+    def test_no_usable_window_never_falls_back_to_system_audio(self):
+        with patch("voice_window.QProcess") as launch:
+            for unavailable in (None, (100, 0), (True, 33), 1234):
+                self.target.return_value = unavailable
+                self.win.target_changed()
+                self.assertFalse(self.win._live.isEnabled())
+                self.assertIn("选择游戏窗口", self.win._hint.text())
+                self.win._request(None)
+            self.target.side_effect = OSError("window no longer available")
+            self.win.target_changed()
+            self.win._request(None)
+            launch.assert_not_called()
+            self.assertTrue(self.win._file.isEnabled())
+
+    def test_paid_translation_does_not_follow_idle_app_switch(self):
+        self.win._translate.setChecked(True)
+        self.win.target_changed()
+        self.assertTrue(self.win._translate.isChecked())
+        self.target.return_value = (678, 3333)
+        self.win.target_changed()
+        self.assertFalse(self.win._translate.isChecked())
+
+    async def test_system_captions_do_not_include_the_current_game(self):
+        self.win._scope.setCurrentIndex(1)
+        self.win._translate.setChecked(True)
+        with patch("voice_window.QProcess") as launch:
+            self.win._live.click()
+            self.win._event(dict(type="cue", start=100, end=200, text="前"))
+            await self.win._task
+            self.model.translate_caption.assert_awaited_once_with("前", [], game=False)
+            proc = launch.return_value
+            proc.readAllStandardOutput.return_value = b""
+            self.win._finished(proc, 0)
+
+    def test_explicit_system_capture_is_visible_and_never_implicitly_reenabled(self):
+        self.target.return_value = None
+        self.win.target_changed()
+        self.win._translate.setChecked(True)
+        self.win._scope.setCurrentIndex(1)
+        self.assertFalse(self.win._translate.isChecked())
+        self.assertIn("全部声音", self.win._hint.text())
+        with patch("voice_window.QProcess") as launch:
+            self.win._live.click()
+            proc = launch.return_value
+            self.assertEqual(proc.start.call_args.args[1][1:], ["--live"])
+            self.win._compact.click()
+            self.assertTrue(self.win._scope_tag.isVisible())
+            self.assertIn("全部系统声音", self.win._scope_tag.text())
+            self.target.return_value = (222, 5678)
+            self.win.target_changed()
+            proc.write.assert_not_called()
+            self.win.close()
+            proc.write.assert_called_once_with(b"stop\n")
+            self.assertEqual(self.win._scope.currentData(), "app")
+            self.win._process = None
+
+    def test_file_import_does_not_depend_on_or_follow_game_selection(self):
+        self.target.return_value = None
+        self.win.target_changed()
+        with patch("voice_window.QProcess") as launch:
+            self.win._request("曲目 1.mp4")
+            proc = launch.return_value
+            self.assertEqual(proc.start.call_args.args[1][1:], ["--file", "曲目 1.mp4"])
+            self.target.return_value = (333, 1234)
+            self.win.target_changed()
+            self.assertEqual(self.win._scope_tag.text(), "文件音轨")
+            proc.write.assert_not_called()
+            self.assertTrue(self.win._can_fill)
+            self.win._process = None
+
+    def test_pending_app_confirmation_rechecks_pid_and_creation_time(self):
+        self.win._append(Cue(10, 100, "残す"))
+        with patch("voice_window.QProcess") as launch:
+            self.win._live.click()
+            self.assertTrue(self.win._confirm.isVisible())
+            self.target.return_value = (1245, 456789)  # recycled PID without an overlay signal
+            self.win._replace()
+            launch.assert_not_called()
+            self.assertFalse(self.win._confirm.isVisible())
+            self.win._live.click()
+            self.target.return_value = (3232, 5555)
+            self.win.target_changed()
+            self.assertFalse(self.win._confirm.isVisible())
+            self.win._replace()  # delayed button event
+            launch.assert_not_called()
+            self.assertEqual(self.win._cues, [Cue(10, 100, "残す")])
+
+    async def test_process_scope_and_switch_cancel_inflight_and_preserve_export(self):
+        started = asyncio.Event()
+
+        async def late(*args, **kwargs):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return "迟到"
+
+        self.model.translate_caption.side_effect = late
+        self.win._translate.setChecked(True)
+        with patch("voice_window.QProcess") as launch:
+            self.win._live.click()
+            proc = launch.return_value
+            self.assertEqual(proc.start.call_args.args[1][1:], ["--process", "1245", "123456789012345678"])
+            self.assertFalse(self.win._scope.isEnabled())
+            self.win._compact.click()
+            self.assertIn("1245", self.win._scope_tag.text())
+            self.assertTrue(self.win._scope_tag.isVisible())
+            self.win._event(dict(type="cue", start=100, end=200, text="前"))
+            task = self.win._task
+            await asyncio.wait_for(started.wait(), 2)
+            self.target.return_value = (5454, 98765)
+            self.win.target_changed()
+            await task
+            proc.write.assert_called_once_with(b"stop\n")
+            proc.readAllStandardOutput.return_value = b'{"type":"cue","start":300,"end":400,"text":"late"}\n'
+            self.win._finished(proc, 0)
+            self.assertIn("5454", self.win._scope_tag.text())
+            self.assertEqual(self.win._cues, [Cue(100, 200, "前")])
+            self.assertTrue(self.win._export.isEnabled())
+            self.assertFalse(self.win._translate.isChecked())
+            self.assertTrue(self.win._live.isEnabled())
+            self.assertFalse(self.win._can_fill)
 
     def test_local_default_compact_and_export(self):
         self.assertTrue(self.win.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
@@ -119,7 +246,69 @@ class VoiceWindowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.win._translated, 3)
         self.assertEqual(self.model.translate_caption.await_args.args[1], [("0", "你好"), ("1", "你好")])
 
+    def test_native_initialization_crash_retries_cpu_once_for_identical_process(self):
+        self.win._model.addItem("Whisper 混合", "whisper")
+        self.win._model.setCurrentIndex(self.win._model.findData("whisper"))
+        with patch("voice_window.QProcess") as launch:
+            first, second = Mock(), Mock()
+            first.readAllStandardOutput.return_value = b""
+            second.readAllStandardOutput.return_value = b""
+            launch.side_effect = [first, second]
+            self.win._live.click()
+            args = first.start.call_args.args[1]
+            self.assertEqual(args[1:4], ["--model", "whisper", "--process"])
+            self.win._event(dict(type="status", text="加载", stage="gpu_init"))
+            self.win._finished(first, 1)
+            self.assertEqual(self.win._model.currentData(), "reazon")
+            self.assertEqual(second.start.call_args.args[1][1:], args[3:])
+            self.win._finished(second, 1)
+            self.assertEqual(launch.call_count, 2)
+            self.assertIsNone(self.win._process)
+
+    def test_no_automatic_audio_restart_on_stop_or_after_gpu_is_ready(self):
+        self.win._model.addItem("Whisper 混合", "whisper")
+        self.win._model.setCurrentIndex(self.win._model.findData("whisper"))
+        for stop in (False, True):
+            with patch("voice_window.QProcess") as launch:
+                proc = launch.return_value
+                proc.readAllStandardOutput.return_value = b""
+                self.win._live.click()
+                self.win._event(dict(type="status", text="加载", stage="gpu_init"))
+                if stop:
+                    self.win._stop_clicked()
+                else:
+                    self.win._event(dict(type="status", text="完成", stage="ready"))
+                self.win._finished(proc, 1)
+                self.assertEqual(launch.call_count, 1)
+
+    async def test_numbered_file_batches_respect_per_cue_budget_and_boundaries(self):
+        self.model.caption_batch_size = 8
+        self.model.translate_captions = AsyncMock(return_value=["甲", "乙", "丙"])
+        self.win._source = "movie.mp4"
+        self.win._translate.setChecked(True)
+        self.win._remaining = 3
+        for i in range(5):
+            self.win._append(Cue(i, i + 1, str(i)))
+        await self.win._task
+        self.model.translate_captions.assert_awaited_once_with(["0", "1", "2"], [], game=False)
+        self.assertEqual(self.win._translated, 3)
+        self.assertEqual([c.zh for c in self.win._cues], ["甲", "乙", "丙", "", ""])
+        self.assertEqual(self.win._remaining, 0)
+
+    async def test_malformed_file_batch_preserves_all_sources(self):
+        self.model.caption_batch_size = 8
+        self.model.translate_captions = AsyncMock(return_value=["甲"])
+        self.win._source = "movie.mp4"
+        self.win._translate.setChecked(True)
+        self.win._remaining = 2
+        for i in range(2):
+            self.win._append(Cue(i, i + 1, str(i)))
+        await self.win._task
+        self.assertEqual([c.zh for c in self.win._cues], ["", ""])
+        self.assertFalse(self.win._translate.isChecked())
+
     async def test_live_prioritizes_latest_three_but_retains_all_sources(self):
+        self.win._target = self.target()
         self.win._translate.setChecked(True)
         self.win._remaining = 50
         for i in range(10):
@@ -167,6 +356,7 @@ class VoiceWindowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.win._task)
 
     async def test_edit_source_invalidates_only_its_translation_and_explicit_fill_uses_fix(self):
+        self.win._target = self.target()
         self.win._append(Cue(8, 852, "前"))
         self.win._append(Cue(900, 1650, "聞き間違い"))
         table = self.win._history

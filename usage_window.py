@@ -5,6 +5,7 @@ from PyQt6.QtWidgets import (
 )
 
 ROLES = {
+    "screen_translation": "识屏合译",
     "translation": "日译中", "read_screen": "识屏", "summary": "剧情摘要",
     "viewport": "窗口标定", "scene": "场景观察", "voice": "语音翻译",
 }

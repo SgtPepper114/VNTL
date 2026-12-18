@@ -293,6 +293,10 @@ class HookerService:
     # Public API — stream management
     # ------------------------------------------------------------------
 
+    @property
+    def attached_pid(self) -> int | None:
+        return self._attached_pid
+
     def get_streams(self) -> list[StreamState]:
         """Return all known streams, ordered by first-seen (dict insertion)."""
         return list(self._streams.values())

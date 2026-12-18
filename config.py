@@ -122,6 +122,7 @@ class Config:
     clipboard_enabled:  bool = False
     # Continuous observation starts only after a game window is selected.
     observation_enabled: bool = True
+    manual_reader: str = "smart"
     auto_game_viewport: bool = True
     translation_mode: str = "manual"  # manual | auto; observation runs in both.
     ocr_stable_ms: int = 600
@@ -221,6 +222,8 @@ def load_config(*, strict: bool = False) -> Config:
             value = data.get(name, getattr(cfg, name))
             if isinstance(value, bool):
                 setattr(cfg, name, value)
+        if data.get("manual_reader") in ("smart", "vision", "separate"):
+            cfg.manual_reader = data["manual_reader"]
         mode = data.get("translation_mode", cfg.translation_mode)
         if mode in ("manual", "auto"):
             cfg.translation_mode = mode

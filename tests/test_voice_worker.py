@@ -133,6 +133,21 @@ class SpeechTests(unittest.TestCase):
         self.assertEqual(len(self.cues()), 1)
         self.assertLess(self.cues()[0]["end"], 7100)
 
+    def test_hybrid_uses_short_cpu_path_and_recovers_suspicious_whisper_text(self):
+        self.result.event, self.result.text = "", "再認識"
+        self.engine.whisper = Mock(silence_fingerprint="無音の出力")
+        self.assertEqual(self.engine._recognize(np.zeros(voice.RATE)), "再認識")
+        self.engine.whisper.recognize.assert_not_called()
+        for output in ("", "無音の出力", "繰り返す" * 4, "あ" * 100):
+            self.engine.whisper.recognize.return_value = output
+            self.assertEqual(self.engine._recognize(np.zeros(voice.RATE * 4)), "再認識")
+        self.engine.whisper.recognize.return_value = "長いセリフ"
+        self.assertEqual(self.engine._recognize(np.zeros(voice.RATE * 4)), "長いセリフ")
+        gpu = self.engine.whisper
+        self.engine.close()
+        self.engine.close()
+        gpu.close.assert_called_once()
+
     def test_ignore_event_tokens_music_and_empty_output(self):
         for event, text in [("<|BGM|>", "これは音楽"), ("<|Speech|>", "<|ja|> ……")]:
             self.result.event, self.result.text = event, text

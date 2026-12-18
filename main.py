@@ -33,6 +33,7 @@ from controller_binding import binding_label
 from fonts import initialize_fonts
 from screenshot_service import ScreenshotService
 from story_library import StoryLibrary, save_context_file
+from manual_reader import ManualReader
 from summary_worker import BackgroundSummarizer
 from observation_service import ObservationService
 
@@ -117,7 +118,7 @@ def make_summary_worker(translator, overlay, cfg, context, autosave=None):
 
 
 async def input_loop(translator, overlay, hooker, screenshots, cfg, context, requests,
-                     summaries=None, observer=None, autosave=None):
+                     summaries=None, observer=None, autosave=None, manual=None):
     owns_worker = summaries is None
     summaries = summaries or make_summary_worker(translator, overlay, cfg, context, autosave)
     if autosave is None:
@@ -125,13 +126,15 @@ async def input_loop(translator, overlay, hooker, screenshots, cfg, context, req
             save_context_file(context, AUTOSAVE_PATH)
     try:
         summaries.request()  # Loaded memory may already meet the token threshold.
-        await _process_inputs(translator, overlay, hooker, screenshots, cfg, context, requests, summaries, observer, autosave)
+        await _process_inputs(translator, overlay, hooker, screenshots, cfg, context, requests,
+                              summaries, observer, autosave, manual)
     finally:
         if owns_worker:
             await summaries.aclose()
 
 
-async def _process_inputs(translator, overlay, hooker, screenshots, cfg, context, requests, summaries, observer, autosave):
+async def _process_inputs(translator, overlay, hooker, screenshots, cfg, context, requests,
+                          summaries, observer, autosave, manual):
     clipboard = QApplication.clipboard()
     cached_screen = None
     last_clipboard = clipboard.text().strip()
@@ -143,15 +146,16 @@ async def _process_inputs(translator, overlay, hooker, screenshots, cfg, context
             if hooker.is_attached:
                 try:
                     hook_epoch = context.epoch
+                    hook_generation = getattr(screenshots, "generation", None)
                     text = hooker.text_queue.get_nowait()
                     await asyncio.sleep(cfg.line_batch_window_ms / 1000)
-                    if hook_epoch != context.epoch:
+                    if hook_epoch != context.epoch or hook_generation != getattr(screenshots, "generation", None):
                         continue
                     items = [text]
                     while not hooker.text_queue.empty():
                         items.append(hooker.text_queue.get_nowait())
                     text = "\n".join(items)
-                    command = "text"
+                    command = "hook"
                 except asyncio.QueueEmpty:
                     pass
             if not command and cfg.clipboard_enabled:
@@ -175,9 +179,12 @@ async def _process_inputs(translator, overlay, hooker, screenshots, cfg, context
             observer.request_display()
             continue
 
+        if command == "screen":
+            overlay.hide_retry_button()
         overlay.set_busy(True)
         operation_started = time.monotonic()
         logger.info("Translation operation started: command=%s", command)
+        prepared = None
         operation_epoch = context.epoch
         operation_target = getattr(screenshots, "generation", None)
 
@@ -206,14 +213,19 @@ async def _process_inputs(translator, overlay, hooker, screenshots, cfg, context
                 cached_screen = None
                 overlay.show_loading("正在识别日文与画面…")
                 logger.info("Translation stage: read_screen")
-                text, scene = await translator.read_screen(image)
+                if manual is not None:
+                    text, scene, prepared = await manual.read(image, operation_current)
+                else:
+                    text, scene = await translator.read_screen(image)
                 if not operation_current():
                     continue
                 if not text.strip():
                     overlay.show_error_text("", "当前画面没有识别到台词。请等待文字显示完整后重试。")
+                    overlay.show_retry_button(lambda: enqueue(requests, "screen"), is_error=True)
                     continue
                 context.current_scene_description = scene or None
-            elif cfg.screenshot_enabled and screenshots.is_attached and command != "retry":
+            elif (cfg.screenshot_enabled and screenshots.is_attached and command != "retry"
+                  and (command != "hook" or hooker.attached_pid == screenshots.selected_pid)):
                 check_provider_key(cfg, "descriptor")
                 logger.info("Translation stage: capture_context")
                 image = await capture_game(screenshots, overlay)
@@ -234,7 +246,13 @@ async def _process_inputs(translator, overlay, hooker, screenshots, cfg, context
             replaced = old_line is not None
             overlay.show_loading()
             logger.info("Translation stage: translate")
-            translated = await translator.translate(text, replace_last=replaced)
+            if prepared and prepared.strip():
+                translated = prepared.strip()
+                previous = (old_line.observation_id, old_line.revision) if old_line else None
+                if not context.commit_manual(text, translated, context.current_scene_description, previous):
+                    continue
+            else:
+                translated = await translator.translate(text, replace_last=replaced)
             if not operation_current():
                 continue
             if not translated:
@@ -260,6 +278,8 @@ async def _process_inputs(translator, overlay, hooker, screenshots, cfg, context
             overlay.show_error_text(text or "", friendly_error(exc))
             if text:
                 overlay.show_retry_button(lambda t=text: enqueue(requests, "retry", t), is_error=True)
+            elif command == "screen":
+                overlay.show_retry_button(lambda: enqueue(requests, "screen"), is_error=True)
         finally:
             overlay.set_busy(False)
             logger.info("Translation operation finished: command=%s elapsed=%.3fs",
@@ -412,7 +432,13 @@ async def main() -> None:
         can_display=lambda: not overlay.is_busy and not translation_blocked_by_dialog(overlay),
     )
 
+    manual = ManualReader(cfg, context, translator, observer.inspect_manual)
+
     def target_changed():
+        manual.reset()
+        overlay.hide_retry_button()
+        clear_requests(hooker.text_queue)
+        overlay.voice_target_changed()
         observer.reset()
         clear_requests(requests)
         summaries.cancel()
@@ -446,7 +472,8 @@ async def main() -> None:
     logger.info("VNTL 日译中启动，模型 %s/%s", cfg.translator_provider, cfg.translator_model)
     try:
         observer.start()
-        await input_loop(translator, overlay, hooker, screenshots, cfg, context, requests, summaries, observer, stories.save)
+        await input_loop(translator, overlay, hooker, screenshots, cfg, context, requests,
+                         summaries, observer, stories.save, manual)
     finally:
         await observer.aclose()
         await summaries.aclose()

@@ -52,6 +52,28 @@ class InputLoopTests(unittest.IsolatedAsyncioTestCase):
                 saved = path.read_text(encoding="utf-8") if path.exists() else ""
         return context, overlay, translator, saved
 
+    async def test_hook_never_pairs_with_another_process_screenshot(self):
+        ctx = ContextManager()
+        cfg = Config(deepseek_api_key="test-placeholder", screenshot_enabled=True, line_batch_window_ms=1)
+        done = asyncio.Event()
+        overlay = Mock()
+        overlay.set_busy.side_effect = lambda busy: None if busy else done.set()
+        tr = Mock(translate=AsyncMock(return_value="译文"))
+        hook = SimpleNamespace(is_attached=True, attached_pid=10, text_queue=asyncio.Queue())
+        hook.text_queue.put_nowait("原文")
+        screen = SimpleNamespace(is_attached=True, selected_pid=20, generation=1)
+        with patch.object(main, "QApplication", SimpleNamespace(clipboard=lambda: SimpleNamespace(text=lambda: ""))), \
+             patch.object(main, "capture_game", AsyncMock()) as capture:
+            task = asyncio.create_task(main.input_loop(tr, overlay, hook, screen, cfg, ctx, asyncio.Queue(),
+                                                      summaries=Mock(), autosave=Mock()))
+            try:
+                await asyncio.wait_for(done.wait(), 2)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            capture.assert_not_awaited()
+            tr.translate.assert_awaited_once_with("原文", replace_last=False)
+
     async def test_screen_ocr_flows_into_translation_and_saved_context(self):
         context, overlay, translator, saved = await self.exercise()
         translator.read_screen.assert_awaited_once_with("fake-jpeg")
@@ -66,6 +88,10 @@ class InputLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(context.history, [])
         self.assertEqual(saved, "")
         overlay.show_error_text.assert_called_once()
+        overlay.hide_retry_button.assert_called_once()
+        with patch.object(main, "enqueue") as retry:
+            overlay.show_retry_button.call_args.args[0]()
+            self.assertEqual(retry.call_args.args[1:], ("screen",))
 
     async def test_failed_retry_preserves_previous_translation(self):
         context, overlay, translator, saved = await self.exercise("retry", "誰？", failure=True, retry=True)

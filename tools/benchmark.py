@@ -3,8 +3,8 @@ Run once per checkout via python tools/benchmark.py PATH --live --output OUT.jso
 Without --live, show fixture counts and make no network calls.
 --check-edit adds a paid translation after changing terminology in-memory.
 --summary-only replaces OCR/translation by the synthetic answers recorded once.
-The full comparison contains three reads, three translations and one
-manual summary. Additional calls are labelled separately.
+Use --manual smart to exercise the combined path, --screens-only to skip
+summarization, or --matrix for a synthetic 13-page UI stress test.
 """
 import argparse
 import asyncio
@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import sys
 import time
+import unicodedata
 from unittest.mock import patch
 
 from PIL import Image, ImageDraw, ImageFont
@@ -39,6 +40,48 @@ def jpeg(text):
     buffer = io.BytesIO()
     frame.save(buffer, format="JPEG", quality=91)
     return buffer.getvalue()
+
+
+MATRIX = (
+    ("宮野「鍵は図書室に返したの？」", 0),
+    ("鈴木「ううん、まだだよ。」", 0),
+    ("図書室へ向かう\nここでもう少し待つ\n教室を出る", 0),
+    ("", 0),
+    ("レン：この本、もう読んだ？", 1),
+    ("ミオ：ううん、まだ読んでない。", 1),
+    ("ミオ：じゃ、先に返しに行ってくれる？", 1),
+    ("レン：東の書庫にある青い箱だよね。", 1),
+    ("ミオ：星の栞は手元に残しておいてね。", 1),
+    ("マスター、ここを離れてはいけません。", 2),
+    ("端末の番号は０８３１、忘れないで。", 2),
+    ("マスター、もう少しお待ちください。", 2),
+    ("扉を開ける\n引き返す", 2),
+)
+
+
+def matrix_frame(text, style):
+    size = [(320, 240), (1280, 720), (960, 540)][style]
+    top = [148, 516, 349][style]
+    px = [14, 36, 28][style]
+    frame = Image.new("RGB", size, ("#302c37", "#17294a", "#302f21")[style])
+    draw = ImageDraw.Draw(frame)
+    for j in range(5):
+        x = 20 + int(size[0] * .2) * j
+        draw.rectangle((x, 40, x + int(size[0] * .1), top - 50), fill="#657281")
+    draw.rectangle((0, top, size[0] - 1, size[1] - 5), fill="#0d1729", outline="#8991b9")
+    if text:
+        font = ImageFont.truetype(str(Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts/meiryo.ttc"), px)
+        draw.multiline_text((size[0] // 16, top + px // 2), text, font=font, fill="#f6f6f6",
+                            spacing=5, stroke_width=int(bool(style)), stroke_fill="#08090a")
+    if not style:
+        frame = frame.resize((640, 480), Image.Resampling.NEAREST)
+    buffer = io.BytesIO()
+    frame.save(buffer, format="JPEG", quality=95, subsampling=0)
+    return buffer.getvalue()
+
+
+def normalize(text):
+    return "".join(unicodedata.normalize("NFKC", text).split())
 
 
 def seed(ctx):
@@ -73,12 +116,20 @@ async def benchmark(options):
     else:
         cfg.game_notes += "\n固定译法：\n" + TERMS
     ctx = ContextManager(cfg.context_summarize_tokens, cfg.context_min_recent_lines)
-    seed(ctx)
-    frames = [] if options.summary_only else [jpeg(text) for text in SAMPLES]
+    if options.matrix:
+        cfg.game_title = "月色図書館（架空）"
+        cfg.game_notes = "游戏角色名保留日语，现实人物按通用译名。"
+        cfg.glossary = "マスター→御主\n星の栞→星笺\n東の書庫→东藏书室"
+        samples = [text for text, _ in MATRIX]
+        frames = [matrix_frame(*row) for row in MATRIX]
+    else:
+        seed(ctx)
+        samples = SAMPLES
+        frames = [] if options.summary_only else [jpeg(text) for text in samples]
     result = {
-        "memory_chars": len(ctx.summary), "history_count": len(ctx.history),
+        "memory_chars": len(ctx.summary or ""), "history_count": len(ctx.history),
         "model": cfg.translator_model, "summary_target": cfg.summary_max_tokens,
-        "eligible": ctx.prepare_summarization().count, "calls": [], "translations": [],
+        "eligible": getattr(ctx.prepare_summarization(), "count", 0), "calls": [], "translations": [],
         "frame_sha256": [hashlib.sha256(frame).hexdigest() for frame in frames]
     }
     if not options.live:
@@ -97,12 +148,31 @@ async def benchmark(options):
     client = tr._clients["deepseek"]
     create = client.chat.completions.create
     role = None
+    manual = None
+    if options.manual:
+        from local_ocr import MeikiReader
+        from manual_reader import ManualReader, inspect_frame
+        local = MeikiReader()
+        cfg.manual_reader = options.manual
+
+        async def inspect(jpeg, previous):
+            return await asyncio.to_thread(inspect_frame, local, jpeg, previous)
+
+        manual = ManualReader(cfg, ctx, tr, inspect)
+        result["manual"] = options.manual
+        call = tr._call
+
+        async def with_role(*args, **kwargs):
+            nonlocal role
+            role = kwargs.get("role", "translation")
+            return await call(*args, **kwargs)
+        tr._call = with_role
 
     def persist():
         options.output.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf8")
 
     async def measured(**kwargs):
-        if len(result["calls"]) >= 8:
+        if len(result["calls"]) >= (20 if options.matrix else 8):
             raise RuntimeError("run budget exceeded")
         start = time.perf_counter()
         response = await create(**kwargs)
@@ -125,14 +195,27 @@ async def benchmark(options):
                 for jp, zh, scene in zip(SAMPLES, answers, scenes):
                     ctx.current_scene_description = scene
                     ctx.add_line(jp, zh)
-            for expected, frame in zip(SAMPLES, frames):
+            for expected, frame in zip(samples, frames):
                 role = "ocr"
-                jp, scene = await tr.read_screen(base64.b64encode(frame).decode("ascii"))
+                encoded = base64.b64encode(frame).decode("ascii")
+                if manual:
+                    jp, scene, zh = await manual.read(encoded, lambda: True)
+                else:
+                    jp, scene = await tr.read_screen(encoded)
+                    zh = None
                 ctx.current_scene_description = scene
-                role = "translation"
-                zh = await tr.translate(jp)
-                result["translations"].append({"expected": expected, "jp": jp, "zh": zh, "scene": scene})
+                if zh and jp:
+                    ctx.commit_manual(jp, zh, scene)
+                elif jp:
+                    role = "translation"
+                    zh = await tr.translate(jp)
+                result["translations"].append({"expected": expected, "jp": jp, "zh": zh, "scene": scene,
+                                               "exact": normalize(expected) == normalize(jp)})
                 persist()
+            if options.screens_only:
+                result["app_totals"] = str(getattr(tr, "usage", None))
+                persist()
+                return
             role = "summary"
             result["summary_count"] = ctx.prepare_summarization().count
             result["summary_committed"] = await tr._summarize_context()
@@ -153,11 +236,18 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkout", type=Path)
     parser.add_argument("--live", action="store_true")
+    parser.add_argument("--manual", choices=("smart", "vision"),
+                        help="Run the production combined screen path on a supporting checkout.")
+    parser.add_argument("--screens-only", action="store_true", help="Skip paid summarization.")
     parser.add_argument("--output", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check-edit", action="store_true")
     mode.add_argument("--summary-only", action="store_true")
+    mode.add_argument("--matrix", action="store_true", help="Run 13 synthetic pages, no summary. Up to 20 calls.")
     options = parser.parse_args()
+    if options.matrix:
+        options.screens_only = True
+        options.manual = options.manual or "smart"
     if not all((options.checkout / f).is_file() for f in ("translator.py", "config.py", "context_manager.py")):
         parser.error("Specify the root of a trusted VNTL checkout.")
     sys.path.insert(0, str(options.checkout.resolve()))

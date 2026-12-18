@@ -75,7 +75,7 @@ def _copy_verified(source, asset, destination, stop, emit):
                 raise SpeechError("语音模型大小异常，已取消安装。")
             out.write(chunk)
             if total >= next_update and asset.size > 1000000:
-                action = "下载" if asset == ARCHIVE else "解压"
+                action = "解压" if asset in (MODEL, TOKENS) else "下载"
                 emit("status", text=f"正在{action}日语语音模型  {total * 100 // asset.size}%")
                 next_update = total + 2 * 1024 * 1024
     if not asset.valid(path):
@@ -91,9 +91,16 @@ def _download(asset, folder, stop, emit):
         return _copy_verified(response, asset, folder, stop, emit)
 
 
-def ensure_models(directory, stop, emit):
+def ensure_models(directory, stop, emit, model="sensevoice"):
     """Install verified model files atomically, never extract arbitrary paths."""
     directory.mkdir(parents=True, exist_ok=True)
+    if model in ("reazon", "whisper"):
+        from speech_models import ensure_reazon
+        if not SILERO.valid(directory / SILERO.name):
+            with tempfile.TemporaryDirectory(dir=directory) as temp:
+                _download(SILERO, Path(temp), stop, emit).replace(directory / SILERO.name)
+        ensure_reazon(directory / "reazon-k2-v2", stop, emit)
+        return
     if all(asset.valid(directory / asset.name) for asset in (MODEL, TOKENS, SILERO)):
         return
     with tempfile.TemporaryDirectory(dir=directory) as temp:
@@ -122,25 +129,43 @@ def ensure_models(directory, stop, emit):
                 (folder / asset.name).replace(directory / asset.name)
 
 
-def create_engine(directory, emit):
+def create_engine(directory, emit, model="sensevoice", *, live=True):
     import sherpa_onnx as sherpa
 
     config = sherpa.VadModelConfig()
     config.silero_vad.model = str(directory / SILERO.name)
-    config.silero_vad.min_silence_duration = .38
+    long_file = model == "whisper" and not live
+    config.silero_vad.min_silence_duration = .9 if long_file else .38
     config.silero_vad.min_speech_duration = .18
-    config.silero_vad.max_speech_duration = 5.
+    # Files can wait for longer phrases. Keep the real-time caption latency
+    # guard short and use the same silence boundary for both.
+    config.silero_vad.max_speech_duration = 18. if long_file else (5. if live else 10.)
     config.silero_vad.window_size = WINDOW
     config.sample_rate = RATE
     vad = sherpa.VoiceActivityDetector(config, buffer_size_in_seconds=30)
-    recognizer = sherpa.OfflineRecognizer.from_sense_voice(
-        model=str(directory / MODEL.name), tokens=str(directory / TOKENS.name),
-        language="ja", use_itn=True, num_threads=4)
-    return SpeechEngine(vad, recognizer, emit)
+    if model in ("reazon", "whisper"):
+        from speech_models import create_reazon
+        recognizer = create_reazon(directory / "reazon-k2-v2")
+    else:
+        recognizer = sherpa.OfflineRecognizer.from_sense_voice(
+            model=str(directory / MODEL.name), tokens=str(directory / TOKENS.name),
+            language="ja", use_itn=True, num_threads=4)
+    if model == "whisper":
+        from whisper_local import create_whisper
+        emit("status", text="正在加载本地 Whisper Turbo…", stage="gpu_init")
+        try:
+            whisper = create_whisper()
+        except Exception as exc:
+            raise SpeechError("无法启动 Whisper，请检查本地模型和 NVIDIA 显卡，或改用 CPU 识别。") from exc
+        emit("status", text="Whisper Turbo 已就绪", stage="ready")
+        return SpeechEngine(vad, recognizer, emit, max_seconds=7 if live else 20, whisper=whisper)
+    return SpeechEngine(vad, recognizer, emit, max_seconds=7 if live else 12)
 
 
 class SpeechEngine:
-    def __init__(self, vad, recognizer, emit):
+    def __init__(self, vad, recognizer, emit, *, max_seconds=7, whisper=None):
+        self.whisper = whisper
+        self.max_seconds = max_seconds
         self.vad = vad
         self.recognizer = recognizer
         self.emit = emit
@@ -160,7 +185,7 @@ class SpeechEngine:
         self.vad.accept_waveform(samples)
         self.voiced = self.voiced + len(samples) if self.vad.is_speech_detected() else 0
         # Silence-based VAD can otherwise wait indefinitely during music.
-        if self.voiced >= RATE * 7:
+        if self.voiced >= RATE * self.max_seconds:
             self.vad.flush()
             self.voiced = 0
         self._drain()
@@ -169,6 +194,28 @@ class SpeechEngine:
         self.vad.flush()
         self.voiced = 0
         self._drain()
+
+    def close(self):
+        if self.whisper is not None:
+            self.whisper.close()
+            self.whisper = None
+
+    def _recognize(self, samples):
+        # Turbo sometimes generates long repeats or boilerplate on fragments.
+        # Short speech and rejected results go through the Japanese transducer.
+        if self.whisper is not None and len(samples) >= RATE * 3:
+            text = self.whisper.recognize(samples).strip()
+            if (text and text != self.whisper.silence_fingerprint
+                    and len(text) <= 14 * len(samples) / RATE + 8
+                    and not re.search(r"(.{3,32})\1{3,}", text)):
+                return text
+        stream = self.recognizer.create_stream()
+        stream.accept_waveform(RATE, samples)
+        self.recognizer.decode_stream(stream)
+        result = stream.result
+        if result.event not in ("", "<|Speech|>"):
+            return ""
+        return re.sub(r"<\|[^|]*\|>", "", result.text).strip()
 
     def _drain(self):
         while not self.vad.empty():
@@ -180,12 +227,8 @@ class SpeechEngine:
             end = round((begin + len(samples)) * 1000 / RATE)
             if end - start < 150:
                 continue
-            stream = self.recognizer.create_stream()
-            stream.accept_waveform(RATE, samples)
-            self.recognizer.decode_stream(stream)
-            result = stream.result
-            text = re.sub(r"<\|[^|]*\|>", "", result.text).strip()
-            if text and result.event in ("", "<|Speech|>") and any(c.isalnum() for c in text):
+            text = self._recognize(samples)
+            if text and any(c.isalnum() for c in text):
                 self.emit("cue", start=start, end=end, text=text)
                 self.last_end = end
 
@@ -236,12 +279,15 @@ class LoopbackQueue:
     def callback(self, data, count, times, status):
         if status & self.audio.paInputOverflow:
             self.skipped = True
+        self.push(data)
+        return None, self.audio.paContinue
+
+    def push(self, data):
         if data and not self.stop.is_set():
             try:
                 self.frames.put_nowait((time.monotonic(), data))
             except Full:
                 self.skipped = True
-        return None, self.audio.paContinue
 
 
 def _consume_live(stream, queue, engine, rate, channels, stop, emit):
@@ -255,7 +301,7 @@ def _consume_live(stream, queue, engine, rate, channels, stop, emit):
         try:
             stamp, data = queue.frames.get(timeout=.12)
         except Empty:
-            if not stream.is_active() and not stop.is_set():
+            if stream is not None and not stream.is_active() and not stop.is_set():
                 raise SpeechError("系统播放设备已断开，请重新启动语音字幕。")
             # WASAPI may stop delivering callbacks when no application plays.
             if not paused and time.monotonic() - started - cursor / rate > .48:
@@ -299,6 +345,42 @@ def transcribe_live(engine, stop, emit):
                       stream_callback=queue.callback) as stream:
             emit("status", text="正在识别默认播放设备的系统声音")
             _consume_live(stream, queue, engine, rate, channels, stop, emit)
+
+
+def transcribe_process(target, engine, stop, emit):
+    """Keep WASAPI reads running while ASR decodes an earlier utterance."""
+    import process_audio
+
+    queue = LoopbackQueue(None, stop, limit=240)
+    ready = threading.Event()
+    errors = []
+
+    def producer():
+        try:
+            process_audio.capture(target, stop, queue.push, ready.set)
+        except process_audio.ProcessEnded:
+            errors.append("所选应用已退出或重启，请重新选择游戏窗口。")
+        except (OSError, AttributeError):
+            errors.append("无法采集所选应用。请检查 Windows 版本、进程权限和窗口选择。")
+        except Exception as exc:
+            errors.append(f"应用音频采集失败（{type(exc).__name__}）。")
+        finally:
+            stop.set()
+            ready.set()
+
+    thread = threading.Thread(target=producer, name="WASAPI process loopback", daemon=True)
+    thread.start()
+    try:
+        ready.wait()
+        if not stop.is_set():
+            emit("status", text="正在听写所选应用")
+        # On target exit drain only its already queued packets and finalize VAD.
+        _consume_live(None, queue, engine, process_audio.RATE, process_audio.CHANNELS, stop, emit)
+    finally:
+        stop.set()
+        thread.join(timeout=1)
+    if errors:
+        raise SpeechError(errors[0])
 
 
 def _pipe_fd(output):
@@ -350,23 +432,55 @@ def _listen(fd, stop):
 
 
 def run(args, stop, emit):
+    model = "reazon"
+    if args[:1] == ["--model"]:
+        if len(args) < 3 or args[1] not in ("sensevoice", "reazon", "whisper"):
+            raise SpeechError("无效的日语识别模型。")
+        model, args = args[1], args[2:]
     live = args == ["--live"]
-    if not live and (len(args) != 2 or args[0] != "--file"):
-        raise SpeechError("用法为 --live 或 --file 文件路径。")
-    if not live and not Path(args[1]).is_file():
-        raise SpeechError("找不到音视频文件。")
+    target = None
+    if len(args) == 3 and args[0] == "--process":
+        if sys.platform != "win32":
+            raise SpeechError("应用音频采集仅支持 Windows。")
+        import process_audio
+        if not all(value.isascii() and value.isdecimal() and len(value) <= 20 for value in args[1:]):
+            raise SpeechError("所选应用信息无效。")
+        pid, created = map(int, args[1:])
+        if not 0 < pid <= 0xffffffff or not 0 < created < 2 ** 64:
+            raise SpeechError("所选应用信息无效。")
+        target = (pid, created)
+        if process_audio.process_target(pid) != target:
+            raise SpeechError("所选应用已退出或无法访问，请重新选择游戏窗口。")
+    elif not live:
+        if len(args) != 2 or args[0] != "--file":
+            raise SpeechError("用法为 --process PID 创建时间、--live 或 --file 文件路径。")
+        if not Path(args[1]).is_file():
+            raise SpeechError("找不到音视频文件。")
+    if model == "whisper":
+        from whisper_local import available
+        if not available():
+            raise SpeechError("未安装可选 Whisper 组件，请使用 ReazonSpeech。")
     emit("status", text="正在检查本地语音模型…")
     try:
-        ensure_models(MODEL_DIR, stop, emit)
+        ensure_models(MODEL_DIR, stop, emit, model)
     except (OSError, tarfile.TarError) as exc:
-        raise SpeechError("无法安装语音模型，请检查 GitHub 网络连接和磁盘空间。") from exc
+        raise SpeechError("无法安装语音模型，请检查 GitHub、Hugging Face 网络连接和磁盘空间。") from exc
     if stop.is_set():
         return
     emit("status", text="正在加载本地语音识别…")
-    engine = create_engine(MODEL_DIR, emit)
+    engine = create_engine(MODEL_DIR, emit, model, live=live or target is not None)
+    try:
+        _transcribe(args, engine, target, live, stop, emit)
+    finally:
+        engine.close()
+
+
+def _transcribe(args, engine, target, live, stop, emit):
     if stop.is_set():
         return
-    if live:
+    if target is not None:
+        transcribe_process(target, engine, stop, emit)
+    elif live:
         try:
             transcribe_live(engine, stop, emit)
         except (LookupError, OSError) as exc:
@@ -413,4 +527,5 @@ def main(args: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    sys.modules.setdefault("voice_worker", sys.modules[__name__])
     raise SystemExit(main(sys.argv[1:]))

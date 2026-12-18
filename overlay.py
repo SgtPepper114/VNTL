@@ -696,9 +696,15 @@ class OverlayWindow(QWidget):
     def _open_voice(self):
         if self._voice_window is None:
             from voice_window import VoiceWindow
-            self._voice_window = VoiceWindow(self._translator)
+            self._voice_window = VoiceWindow(self._translator, self._screenshot_service.audio_target)
+        else:
+            self._voice_window.target_changed()
         self._voice_window.showNormal()
         self._voice_window.raise_()
+
+    def voice_target_changed(self):
+        if self._voice_window is not None:
+            self._voice_window.target_changed()
 
     def stop_voice(self, shutdown=False):
         if self._voice_window is not None:

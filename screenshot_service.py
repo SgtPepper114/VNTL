@@ -34,6 +34,7 @@ _LAST_SCREENSHOT_PATH  = os.path.expanduser("~/.config/vntl/last_screenshot.jpg"
 if sys.platform == "win32":
     import ctypes
     import ctypes.wintypes as wt
+    from process_audio import process_target
 
     _user32 = ctypes.WinDLL("user32", use_last_error=True)
     _WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
@@ -50,6 +51,8 @@ if sys.platform == "win32":
     _user32.ClientToScreen.argtypes = [wt.HWND, ctypes.POINTER(wt.POINT)]
     _user32.ClientToScreen.restype = wt.BOOL
     _user32.GetForegroundWindow.restype = wt.HWND
+    _user32.WindowFromPoint.argtypes = [wt.POINT]
+    _user32.WindowFromPoint.restype = wt.HWND
     _user32.SetWindowDisplayAffinity.argtypes = [wt.HWND, wt.DWORD]
     _user32.SetWindowDisplayAffinity.restype = wt.BOOL
     _user32.GetWindowDisplayAffinity.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
@@ -121,6 +124,7 @@ class ScreenshotService:
     def __init__(self) -> None:
         self._last_thumb: Optional[bytes] = None
         self._pid: Optional[int] = None
+        self._audio_target: tuple[int, int] | None = None
         self.threshold: float = 15.0
         self.cooldown: float = 1.0
         self._last_trigger_time: float = 0.0
@@ -133,10 +137,22 @@ class ScreenshotService:
     def is_attached(self) -> bool:
         return self._pid is not None
 
+    @property
+    def selected_pid(self) -> int | None:
+        return self._pid
+
+    def audio_target(self) -> tuple[int, int] | None:
+        """Only the original process may start audio for this selection."""
+        if self._audio_target and process_target(self._pid) == self._audio_target:
+            return self._audio_target
+        return None
+
     def set_pid(self, pid: Optional[int]) -> None:
         if pid is not None and (not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0):
             raise ValueError("游戏进程 ID 必须是正整数。")
-        changed = pid != self._pid
+        target = process_target(pid) if pid and sys.platform == "win32" else None
+        changed = pid != self._pid or target != self._audio_target
+        self._audio_target = target
         if changed:
             self.generation += 1
             self._last_thumb = None
@@ -199,6 +215,29 @@ class ScreenshotService:
         img.save(buf, format="JPEG", quality=95, subsampling=0)
         return base64.b64encode(buf.getvalue()).decode("ascii")
 
+    def _check_capture(self, generation, hwnd, bounds):
+        if generation != self.generation:
+            raise RuntimeError("游戏窗口已切换，请重新识屏。")
+        if sys.platform != "win32":
+            return
+        owner = wt.DWORD()
+        _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value != self._pid or self.audio_target() is None:
+            raise RuntimeError("无法确认原游戏进程，请重新选择游戏窗口。")
+        _user32.GetWindowThreadProcessId(_user32.GetForegroundWindow(), ctypes.byref(owner))
+        if owner.value == self._pid:
+            return
+        # Clicking the overlay can change focus. Check for other applications
+        # covering the selected region before accepting a manual screenshot.
+        # These probes do not replace the requirement for an unobstructed view.
+        x, y, width, height = bounds
+        for nx, ny in ((1, 1), (9, 1), (5, 5), (1, 9), (5, 9)):
+            window = _user32.WindowFromPoint(wt.POINT(x + width * nx // 10, y + height * ny // 10))
+            if not window or not _user32.GetWindowThreadProcessId(window, ctypes.byref(owner)):
+                raise RuntimeError("请将游戏切换到前台并保持画面无遮挡。")
+            if owner.value not in (self._pid, os.getpid()):
+                raise RuntimeError("其他应用可能遮挡游戏，请将游戏切换到前台。")
+
     def _capture_bound_image(self):
         """Read only the selected game's visible client area, never the desktop.
 
@@ -209,6 +248,7 @@ class ScreenshotService:
             raise RuntimeError("截图组件不可用，请重新安装项目依赖（mss 和 Pillow）。")
         if self._pid is None:
             raise RuntimeError("请先选择游戏或模拟器窗口，再读取屏幕。")
+        generation = self.generation
         hwnd = _find_game_window(self._pid)
         if hwnd is None:
             raise RuntimeError("找不到已选择的游戏窗口；游戏可能已关闭，请重新选择。")
@@ -221,13 +261,19 @@ class ScreenshotService:
         if width <= 0 or height <= 0:
             raise RuntimeError("游戏窗口没有可读取的画面，请恢复窗口后重试。")
         region = {"left": x, "top": y, "width": width, "height": height}
+        self._check_capture(generation, hwnd, bounds)
         try:
             with mss.mss() as sct:
                 raw = sct.grab(region)
-                return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+                image = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
         except Exception as exc:
             logger.warning("Bound game capture failed: %s", type(exc).__name__)
             raise RuntimeError("游戏截图失败，请使用窗口模式并保持游戏画面可见后重试。") from exc
+
+        self._check_capture(generation, hwnd, bounds)
+        if _client_screen_rect(hwnd) != bounds:
+            raise RuntimeError("游戏窗口位置或尺寸已改变，请重新识屏。")
+        return image
 
     def capture_for_text(self) -> str:
         """Return a detailed JPEG for OCR, or raise a user-readable error.

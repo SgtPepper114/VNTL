@@ -108,8 +108,7 @@ def _create_engine(paths: tuple[Path, ...], threads: int):
     from meikiocr import MeikiOCR
 
     class LocalMeikiOCR(MeikiOCR):
-        # Upstream 0.3.5 does not expose session options/model paths. Override
-        # only construction; all detection/recognition logic remains upstream.
+        # Upstream 0.3.5 does not expose session options/model paths.
         def __init__(self):
             options = ort.SessionOptions()
             options.intra_op_num_threads = threads
@@ -128,12 +127,206 @@ def _create_engine(paths: tuple[Path, ...], threads: int):
             # unchanged here instead of correcting words from a built-in lexicon.
             return text, chars
 
+        def _process_recognition_pipeline(self, image, text_boxes, indices, results,
+                                          rec_threshold, punct_conf_factor, is_vertical):
+            infer = super()._process_recognition_pipeline
+            if is_vertical:
+                # Meiki already tiles long vertical lines.
+                return infer(image, text_boxes, indices, results, rec_threshold, punct_conf_factor, True)
+
+            def read(boxes, pixels=image):
+                batch = [{"text": "", "chars": [], "is_vertical": False} for _ in boxes]
+                infer(pixels, boxes, list(range(len(boxes))), batch, rec_threshold, punct_conf_factor, False)
+                return batch
+
+            _read_horizontal(read, text_boxes, indices, results, image.shape[:2])
+            _zoom_weak_lines(read, image, text_boxes, indices, results)
+
     return LocalMeikiOCR()
 
 
 def _image_as_bgr(image: Image.Image):
+    import cv2
     import numpy as np
-    return np.asarray(image.convert("RGB"))[:, :, ::-1].copy()
+    rgb = image if image.mode == "RGB" else image.convert("RGB")
+    return cv2.cvtColor(np.asarray(rgb), cv2.COLOR_RGB2BGR)
+
+
+def _line_crops(box):
+    """Give each horizontal crop context on both sides and a disjoint core."""
+    x, y, right, bottom = box
+    width, height = right - x, bottom - y
+    # Recognition is 960x32 with at most 48 characters. Beyond about 32
+    # full-width glyphs the whole line gets progressively shrunk to fit.
+    if width <= 32 * height:
+        yield box, None
+        return
+    count = min(8, math.ceil(width / (24 * height)))
+    margin = round(2.35 * height)
+    for part in range(count):
+        lo = x + round(width * part / count)
+        hi = x + round(width * (part + 1) / count)
+        yield [max(x, lo - margin), y, min(right, hi + margin), bottom], (lo, hi)
+
+
+def _retry_crop(line, box, image_shape):
+    """Request a second local read only for likely clipping or weak glyphs."""
+    x, y, right, bottom = box
+    image_height, image_width = image_shape
+    height = bottom - y
+    chars = line["chars"]
+    text = line["text"]
+    if len(chars) < 2:
+        return None
+    first, second = chars[0]["bbox"], chars[1]["bbox"]
+    # The opening quote and its neighbour are particularly prone to
+    # suppressing each other at a tight left crop.
+    if len(chars) >= 3 and x > 0 and (
+        first[0] - x > 0.25 * height
+        or (text.startswith(("「", "『")) and second[0] - first[2] > 0.3 * height)
+    ):
+        margin = round(height * 0.58)
+        if not text.endswith(("」", "』")) and right - chars[-1]["bbox"][2] > height * 0.1:
+            right = min(image_width, right + margin)
+        return [max(0, x - margin), y, right, bottom]
+    scores = [c["conf"] for c in chars]
+    if min(scores) < 0.5 or (len(chars) <= 6 and statistics.mean(scores) < 0.88):
+        pad = round(height * 0.1)
+        return [max(0, x - round(height * 0.42)), max(0, y - pad), right, min(image_height, bottom + pad)]
+    return None
+
+
+def _better_read(original, candidate):
+    """Only accept an observed repair. Never infer missing text from a lexicon."""
+    old, new = original["text"], candidate["text"]
+    scores = [c["conf"] for c in candidate["chars"]]
+    if len(old) < 2 or len(scores) != len(new):
+        return False
+    if len(new) == len(old) + 2:
+        return (new[1:-1] == old and new[0] + new[-1] in ("「」", "『』")
+                and min(scores[0], scores[-1]) >= 0.6)
+    if len(new) == len(old) + 1 and new[0] in "「『" and min(scores[:2]) >= 0.6:
+        if old[0] in "「『":
+            return new[1] not in "「『" and new[0] + new[2:] == old
+        return new[1:] == old and new[0] + new[-1] in ("「」", "『』")
+    if len(new) != len(old):
+        return False
+    previous = [c["conf"] for c in original["chars"]]
+    # For faint text and tiny nameplates, require agreement on all but one
+    # character and a clear confidence gain on the weakest part of the line.
+    changed = [i for i, (a, b) in enumerate(zip(old, new)) if a != b]
+    return (len(changed) <= 1 and all(scores[i] >= previous[i] + 0.1 for i in changed)
+            and min(scores) >= max(0.7, min(previous) + 0.1)
+            and statistics.mean(scores) >= statistics.mean(previous) - 0.04)
+
+
+def _is_furigana(line, base):
+    """A separate tiny hiragana reading tightly aligned to a kanji group."""
+    text = line["text"]
+    if not (3 <= len(text) <= 12 and all("ぁ" <= ch <= "ゖ" for ch in text)):
+        return False
+    if not base["chars"] or len(line["chars"]) != len(text):
+        return False
+    x, y, _, bottom = line["chars"][0]["bbox"]
+    right = line["chars"][-1]["bbox"][2]
+    _, top, _, end = base["chars"][0]["bbox"]
+    height = end - top
+    if not (0 < bottom - y <= height * 0.55 and -0.08 * height <= top - bottom <= 0.15 * height):
+        return False
+    under = [c for c in base["chars"] if x <= (c["bbox"][0] + c["bbox"][2]) / 2 <= right]
+    return (2 <= len(under) < len(text)
+            and all("一" <= c["char"] <= "鿿" and c["conf"] >= 0.7 for c in under)
+            and abs(x - under[0]["bbox"][0]) <= 0.25 * height
+            and abs(right - under[-1]["bbox"][2]) <= 0.25 * height)
+
+
+def _read_horizontal(read, boxes, indices, results, image_shape):
+    """Keep original detector ordering, absolute character boxes and scores."""
+    crops, mapping = [], []
+    for index in indices:
+        for box, core in _line_crops(boxes[index]["bbox"]):
+            crops.append({"bbox": box})
+            mapping.append((index, core))
+    retries = {}
+    for (index, core), line in zip(mapping, read(crops)):
+        if core is None:
+            results[index] = line
+            if len(retries) < 4:
+                retry = _retry_crop(line, boxes[index]["bbox"], image_shape)
+                if retry:
+                    retries[index] = {"bbox": retry}
+            continue
+        lo, hi = core
+        for char in line["chars"]:
+            left, _, right, _ = char["bbox"]
+            if lo <= (left + right) / 2 < hi:
+                results[index]["chars"].append(char)
+                results[index]["text"] += char["char"]
+    # One bounded batch at most. Never repeat full-frame detection.
+    if retries:
+        for index, line in zip(retries, read(list(retries.values()))):
+            if _better_read(results[index], line):
+                results[index] = line
+    for index, following in zip(indices, indices[1:]):
+        if following == index + 1 and _is_furigana(results[index], results[following]):
+            results[index] = {"text": "", "chars": [], "is_vertical": False}
+
+
+def _zoom_weak_lines(read, image, boxes, indices, results):
+    """Reread at most two low-confidence tiny crops without rerunning detection."""
+    height, width = image.shape[:2]
+    if max(width, height) < 1280:
+        return
+    attempts = 0
+    for i in indices:
+        old = results[i]
+        x, y, right, bottom = boxes[i]["bbox"]
+        if (not 2 <= len(old["chars"]) <= 32 or bottom - y > 20
+                or min(c["conf"] for c in old["chars"]) >= 0.5):
+            continue
+        nameplate = False
+        if i + 1 in indices:
+            left, top, end, base = boxes[i + 1]["bbox"]
+            nameplate = (0 <= top - bottom <= 2 * (bottom - y) and abs(left - x) <= 2 * (bottom - y)
+                         and base - top > bottom - y and end - left > right - x)
+        attempts += 1
+        _zoom_line(read, image, (x, y, right, bottom), old, nameplate=nameplate)
+        if attempts == 2:
+            break
+
+
+def _zoom_line(read, image, box, old, *, nameplate=False):
+    """Require agreement across two margins. Keep the original frame geometry."""
+    import numpy as np
+
+    x, y, right, bottom = box
+    x0, y0 = max(0, x - 8), max(0, y - 8)
+    # Resampling treats the BGR channels independently. Only a small strip
+    # goes through Lanczos; the normal recognizer uses linear interpolation.
+    crop = Image.fromarray(image[y0:bottom + 8, x0:right + 8])
+    zoom = np.asarray(crop.resize((crop.width * 2, crop.height * 2), Image.Resampling.LANCZOS))
+    views = [{"bbox": [max(0, (x - x0) * 2 - dx), max(0, (y - y0) * 2 - dy),
+                       min(zoom.shape[1], (right - x0) * 2 + dx),
+                       min(zoom.shape[0], (bottom - y0) * 2 + dy)]}
+             for dx, dy in ((2, 2), (6, 4))]
+    a, b = read(views, zoom)
+    if not a["text"] or a["text"] != b["text"]:
+        return
+    source, target = old["text"], a["text"]
+    # A tiny nameplate may acquire a spurious trailing comma. Do not remove
+    # arbitrary weak glyphs, terminal stops or punctuation in body text.
+    trimmed = (nameplate and 3 <= len(source) <= 6 and source == target + "、"
+               and old["chars"][-1]["conf"] < 0.4)
+    if not trimmed and len(source) != len(target):
+        return
+    changes = [j for j, (x, y) in enumerate(zip(source, target)) if x != y]
+    if len(changes) > 1 or any(old["chars"][j]["conf"] >= 0.5 for j in changes):
+        return
+    weak, best = sorted((a, b), key=lambda line: min(c["conf"] for c in line["chars"]))
+    if min(c["conf"] for c in weak["chars"]) < 0.4 or min(c["conf"] for c in best["chars"]) < 0.6:
+        return
+    old["text"] = target
+    old["chars"] = [dict(c, bbox=original["bbox"]) for c, original in zip(best["chars"], old["chars"])]
 
 
 def _bbox(value, width: int, height: int) -> tuple[int, int, int, int] | None:
