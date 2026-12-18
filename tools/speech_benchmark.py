@@ -156,6 +156,8 @@ def evaluate(args):
     cues = []
 
     def emit(kind, **fields):
+        if kind == "status" and fields.get("stage") == "cpu_only":
+            raise RuntimeError("Whisper switched to CPU; refusing to report results for the wrong model.")
         if kind == "cue":
             cues.append(fields)
 
@@ -175,7 +177,7 @@ def evaluate(args):
             # Reuse the loaded recognizer. VAD and timing are independent per file.
             base.vad.reset()
             engine = worker.SpeechEngine(base.vad, base.recognizer, emit, max_seconds=base.max_seconds,
-                                         whisper=base.whisper)
+                                         whisper=base.whisper, live=args.live_vad)
             start = time.perf_counter()
             worker.transcribe_file(wav, engine, stop, emit)
             elapsed_s = time.perf_counter() - start

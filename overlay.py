@@ -9,7 +9,7 @@ from PyQt6.QtCore import Qt, QPoint, QSize, QTimer, QEvent
 from PyQt6.QtGui import QColor, QFont, QPainter
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QDialog, QDialogButtonBox,
-    QFileDialog, QFrame, QHeaderView, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QFileDialog, QFrame, QHeaderView, QHBoxLayout, QLabel, QLayout, QLineEdit, QListWidget,
     QListWidgetItem, QMessageBox, QPushButton, QRadioButton, QTextEdit,
     QScrollArea, QSizePolicy, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
@@ -27,14 +27,12 @@ logger = logging.getLogger(__name__)
 
 
 class _ResizeGrip(QWidget):
-    """Bottom-right resize handle; works on both Wayland and X11."""
+    """Shared drag state for the corner grip and the frameless window edges."""
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
         self.setCursor(Qt.CursorShape.SizeFDiagCursor)
-        self._sizing = False
-        self._press_pos: QPoint | None = None
-        self._press_size: QSize | None = None
+        self.edges = Qt.Edge(0)
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
@@ -48,24 +46,42 @@ class _ResizeGrip(QWidget):
             painter.drawLine(w - offset, h, w, h - offset)
         painter.end()
 
+    def begin(self, edges, event):
+        self.edges = edges
+        self._press_pos = event.globalPosition().toPoint()
+        self._press_geometry = self.window().geometry()
+
+    def drag(self, event):
+        if not self.edges or not event.buttons() & Qt.MouseButton.LeftButton:
+            return
+        delta = event.globalPosition().toPoint() - self._press_pos
+        # Even after dragging past the opposite edge the grip and the menu
+        # must remain reachable. Toolbar contents impose no minimum width.
+        rect = self._press_geometry.adjusted(0, 0, 0, 0)
+        if self.edges & Qt.Edge.LeftEdge:
+            rect.setLeft(min(rect.left() + delta.x(), rect.right() - self.width() + 1))
+        if self.edges & Qt.Edge.RightEdge:
+            rect.setWidth(max(self.width(), rect.width() + delta.x()))
+        if self.edges & Qt.Edge.TopEdge:
+            rect.setTop(min(rect.top() + delta.y(), rect.bottom() - self.height() - 32 + 1))
+        if self.edges & Qt.Edge.BottomEdge:
+            rect.setHeight(max(self.height() + 32, rect.height() + delta.y()))
+        self.window().setGeometry(rect)
+
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
-            self._sizing = True
-            self._press_pos = event.globalPosition().toPoint()
-            self._press_size = self.window().size()
+            self.begin(Qt.Edge.RightEdge | Qt.Edge.BottomEdge, event)
 
     def mouseMoveEvent(self, event) -> None:
-        if self._sizing and event.buttons() & Qt.MouseButton.LeftButton:
-            delta = event.globalPosition().toPoint() - self._press_pos
-            win = self.window()
-            win.resize(
-                max(win.minimumWidth(),  self._press_size.width()  + delta.x()),
-                max(win.minimumHeight(), self._press_size.height() + delta.y()),
-            )
+        self.drag(event)
 
     def mouseReleaseEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
-            self._sizing = False
+            self.edges = Qt.Edge(0)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.window()._restore_size()
 
 
 class _ContextPopup(QFrame):
@@ -432,6 +448,7 @@ class OverlayWindow(QWidget):
         )
         if self._native_window_opacity:
             self._background_layer = BackgroundLayer(self)
+            self._background_layer.setMouseTracking(True)
             self._background_layer.set_color(cfg.overlay.bg_color)
             self._background_layer.enable_foreground()
 
@@ -457,11 +474,13 @@ class OverlayWindow(QWidget):
         else:
             self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        self.setMinimumSize(510, 150)
+        self.setMouseTracking(True)
 
     def _setup_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 36, 12, 10)
+        # A scroll area and the full toolbar have large minimum size hints.
+        # Let the window choose which controls fit instead of forcing their widths.
+        layout.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
         layout.setSpacing(4)
 
         # Ruby needs extra vertical space. A scrollable text area keeps every
@@ -512,6 +531,10 @@ class OverlayWindow(QWidget):
         self._en_label.setAlignment(Qt.AlignmentFlag.AlignLeft)
         self._en_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self._subtitle_layout.addWidget(self._en_label)
+        for label in (self._jp_label, self._en_label):
+            policy = label.sizePolicy()
+            policy.setHorizontalPolicy(QSizePolicy.Policy.Ignored)
+            label.setSizePolicy(policy)
         self._subtitle_layout.addStretch()
         self._subtitle_layout_timer = QTimer(self)
         self._subtitle_layout_timer.setSingleShot(True)
@@ -521,11 +544,14 @@ class OverlayWindow(QWidget):
         self._subtitle_layout_timer.start(0)
 
         # Background activity has its own footer and never replaces subtitles.
-        self._status_layout = QHBoxLayout()
+        self._footer = QWidget(self)
+        self._status_layout = QHBoxLayout(self._footer)
+        self._status_layout.setContentsMargins(0, 0, self._HANDLE_SIZE, 0)
         self._status_layout.setSpacing(6)
-        layout.addLayout(self._status_layout)
-        grip = _ResizeGrip(self)
-        grip.setFixedSize(self._HANDLE_SIZE, self._HANDLE_SIZE)
+        layout.addWidget(self._footer)
+        self._grip = _ResizeGrip(self)
+        self._grip.setFixedSize(self._HANDLE_SIZE, self._HANDLE_SIZE)
+        self._grip.setToolTip("拖动调整大小，双击恢复默认尺寸")
 
         # Gear button — absolutely positioned top-right, NOT in the layout
         self._gear_btn = QPushButton("⚙", self)
@@ -591,24 +617,51 @@ class OverlayWindow(QWidget):
         self._retry_btn.clicked.connect(self._on_retry_clicked)
         self._retry_btn.hide()
         self._capture_btn = QPushButton("识屏翻译", self)
-        self._capture_btn.setGeometry(10, 4, 86, 24)
         self._capture_btn.setToolTip("翻译当前游戏画面（Ctrl+Alt+T）")
-        self._capture_btn.setStyleSheet("QPushButton {color: white; background: #424271; border: 0; border-radius: 4px;} QPushButton:hover {background: #5a5a92;}")
+        secondary = (
+            "QPushButton {color:#e0e5f2; background:#303649; border:0; border-radius:5px;}"
+            "QPushButton:hover {background:#46516e; color:white;}"
+            "QPushButton:disabled {background:#242837; color:#8f97ad;}"
+        )
+        self._capture_btn.setStyleSheet(
+            "QPushButton {color:#102b2b; background:#75dbca; border:0; border-radius:5px; font-weight:bold;}"
+            "QPushButton:hover {background:#98efdf;}"
+            "QPushButton:disabled {background:#264340; color:#a5bebc;}"
+        )
+        self._voice_btn = QPushButton("语音字幕", self)
+        self._voice_btn.setStyleSheet(secondary + "QPushButton:enabled {color:#94efdd; border:1px solid #42736e;}")
+        self._voice_btn.setToolTip("只听选定游戏的声音，或打开音视频文件")
+        self._voice_btn.setEnabled(self._translator is not None)
+        self._voice_btn.clicked.connect(self._open_voice)
         self._capture_btn.clicked.connect(self._request_screen_fn)
         self._window_btn = QPushButton("选择游戏窗口", self)
-        self._window_btn.setGeometry(104, 4, 100, 24)
-        self._window_btn.setToolTip("选择 DuckStation、ePSXe 等游戏窗口；仅截图，不注入模拟器")
-        self._window_btn.setStyleSheet(self._capture_btn.styleSheet())
+        self._window_btn.setStyleSheet(secondary)
         self._window_btn.clicked.connect(self._attach_screenshot)
         self._translation_mode_btn = QPushButton(self)
-        self._translation_mode_btn.setGeometry(212, 4, 62, 24)
-        self._translation_mode_btn.setStyleSheet(self._capture_btn.styleSheet())
+        self._translation_mode_btn.setStyleSheet(secondary)
         self._translation_mode_btn.clicked.connect(self._toggle_translation_mode)
         self._observation_btn = QPushButton(self)
-        self._observation_btn.setGeometry(280, 4, 66, 24)
-        self._observation_btn.setStyleSheet(self._capture_btn.styleSheet())
+        self._observation_btn.setStyleSheet(secondary)
         self._observation_btn.clicked.connect(self._toggle_observation)
-        self._position_top_buttons()
+
+        for button in (self._capture_btn, self._voice_btn, self._window_btn,
+                       self._translation_mode_btn, self._observation_btn):
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+        for button, label in ((self._gear_btn, "设置"), (self._backlog_btn, "翻译历史"),
+                              (self._context_btn, "剧情记忆"), (self._exit_btn, "退出 VNTL")):
+            button.setToolTip(label)
+            button.setAccessibleName(label)
+
+        self._more_btn = QPushButton("⋯", self)
+        self._more_btn.setStyleSheet(
+            "QPushButton { color: #cfdbf9; background: #363648; border: none;"
+            " font-size: 17px; border-radius: 4px; }"
+            "QPushButton:hover { color: white; background: #484866; }"
+        )
+        self._more_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._more_btn.setToolTip("更多操作")
+        self._more_btn.setAccessibleName("更多操作")
+        self._more_btn.clicked.connect(self._show_more)
 
         # Legacy scene-change indicator, hidden until the first capture.
         self._scene_diff_label = QLabel("", self)
@@ -632,7 +685,7 @@ class OverlayWindow(QWidget):
         self._observation_status_label = QLabel(self)
         self._observation_status_label.setTextFormat(Qt.TextFormat.PlainText)
         self._observation_status_label.setStyleSheet(
-            "color: rgba(190,190,210,210); font-size: 10px; background: transparent;"
+            "color: #b2b9ce; font-size: 11px; background: transparent;"
         )
         self._observation_status_label.setMinimumWidth(0)
         self._observation_status_label.setSizePolicy(
@@ -641,7 +694,9 @@ class OverlayWindow(QWidget):
         self._status_layout.addWidget(self._scene_diff_label)
         self._status_layout.addWidget(self._summ_label)
         self._status_layout.addWidget(self._observation_status_label, 1)
-        for caption, slot in (("语音字幕", self._open_voice), ("用量", self._open_usage)):
+        self._footer_buttons = []
+        self._profile_popup = None
+        for caption, slot in (("切换作品", self._show_profiles), ("用量", self._open_usage)):
             button = QPushButton(caption, self)
             button.setFixedHeight(19)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -651,9 +706,16 @@ class OverlayWindow(QWidget):
                 "QPushButton:hover { background: #3d5981; color: white; }"
             )
             button.clicked.connect(slot)
-            button.setEnabled(self._translator is not None)
-            self._status_layout.addWidget(button)
-        self._status_layout.addWidget(grip)
+            if not self._footer_buttons:
+                self._profile_btn = button
+                button.setMaximumWidth(146)
+                self._status_layout.insertWidget(0, button)
+            else:
+                button.setEnabled(self._translator is not None)
+                self._status_layout.addWidget(button)
+            self._footer_buttons.append(button)
+        self.update_game_title()
+        self._update_target()
         self.update_observation_controls()
 
         # Inline context popup (right-click menu, Wayland-compatible)
@@ -669,19 +731,98 @@ class OverlayWindow(QWidget):
             "选择文字流…", self._pick_streams
         )
         self._ctx_popup.add_action("显示／隐藏浮窗（Ctrl+Alt+H）", self.toggle_visible)
+        self._ctx_popup.add_action("恢复默认尺寸", self._restore_size)
+
+        # Reuse each owning button's click handler and enabled state. In
+        # particular, a hidden retry action must never point at an old sentence.
+        self._more_popup = _ContextPopup(self)
+        self._more_actions = {}
+        for source, title in (
+            (self._capture_btn, "识屏翻译"), (self._voice_btn, "语音字幕"),
+            (self._window_btn, "选择游戏窗口"),
+            (self._retry_btn, "重试当前翻译"),
+            (self._translation_mode_btn, ""), (self._observation_btn, ""),
+            (self._profile_btn, "切换作品记忆"), (self._footer_buttons[1], "用量"),
+            (self._backlog_btn, "翻译历史"), (self._context_btn, "剧情记忆"),
+            (self._gear_btn, "设置"), (self._minimize_btn, "最小化"), (self._exit_btn, "退出"),
+        ):
+            self._more_actions[source] = self._more_popup.add_action(title, source.click)
+        self._more_popup.add_separator()
+        self._more_popup.add_action("恢复默认尺寸", self._restore_size)
+        self._position_top_buttons()
+
+    def _restore_size(self):
+        default = OverlayConfig()
+        self.resize(default.width, default.height)
+
+    def _show_more(self):
+        self._more_actions[self._translation_mode_btn].setText(
+            "切换为手动显示" if self._cfg.translation_mode == "auto" else "切换为自动显示")
+        self._more_actions[self._observation_btn].setText(
+            "暂停观察" if self._cfg.observation_enabled else "恢复观察")
+        for source, action in self._more_actions.items():
+            needed = source.isHidden() and (source is not self._retry_btn or self._retry_fn is not None)
+            action.setVisible(needed)
+            action.setEnabled(source.isEnabled())
+        self._more_popup.popup_at(self._more_btn.geometry().bottomLeft() + QPoint(0, 4))
 
     def _position_top_buttons(self) -> None:
-        exit_x = self.width() - self._exit_btn.width() - 4
-        self._exit_btn.move(exit_x, 4)
-        minimize_x = exit_x - self._minimize_btn.width() - 4
-        self._minimize_btn.move(minimize_x, 4)
-        gear_x = minimize_x - self._gear_btn.width() - 4
-        self._gear_btn.move(gear_x, 4)
-        backlog_x = gear_x - self._backlog_btn.width() - 4
-        self._backlog_btn.move(backlog_x, 4)
-        context_x = backlog_x - self._context_btn.width() - 4
-        self._context_btn.move(context_x, 4)
-        self._retry_btn.move(context_x - self._retry_btn.width() - 4, 4)
+        """Reflow in logical pixels, reserving a draggable gap on the title bar."""
+        width, height = self.width(), self.height()
+        side = 12 if width >= 360 else 6 if width >= 120 else 3
+        footer = height >= 114 and width >= 140
+        self._footer.setVisible(footer)
+        for button, threshold in zip(self._footer_buttons, (140, 215)):
+            button.setVisible(footer and width >= threshold)
+        self.layout().setContentsMargins(side, 36, side if footer else self._HANDLE_SIZE + 2,
+                                         8 if footer else 3)
+        self._grip.move(width - self._HANDLE_SIZE, height - self._HANDLE_SIZE)
+        self._grip.raise_()
+
+        # Keep the original order, but fold the least-used actions first.
+        left = (self._capture_btn, self._voice_btn, self._window_btn,
+                self._translation_mode_btn, self._observation_btn)
+        right = (self._retry_btn, self._context_btn, self._backlog_btn,
+                 self._gear_btn, self._minimize_btn, self._exit_btn)
+        sizes = {b: max(w, b.fontMetrics().horizontalAdvance(b.text()) + 10)
+                 for b, w in zip(left, (82, 82, 100, 68, 68))}
+        active = set(left + right)
+        if self._retry_fn is None:
+            active.remove(self._retry_btn)
+        more = any(button.isHidden() for button in self._footer_buttons)
+
+        def needed():
+            a = sum(sizes[b] + 6 for b in left if b in active)
+            b = sum(button.width() + 4 for button in right if button in active)
+            return side + a + 16 + b + (28 if more else 0)
+
+        if needed() > width:
+            for button in left:
+                sizes[button] = button.fontMetrics().horizontalAdvance(button.text()) + 10
+        for source in (self._context_btn, self._backlog_btn, self._translation_mode_btn,
+                       self._observation_btn, self._minimize_btn, self._exit_btn,
+                       self._window_btn, self._gear_btn, self._retry_btn, self._voice_btn,
+                       self._capture_btn):
+            if needed() <= width:
+                break
+            active.discard(source)
+            more = True
+
+        x = side
+        for button in left:
+            button.setVisible(button in active)
+            if button in active:
+                button.setGeometry(x, 4, sizes[button], 24)
+                x += sizes[button] + 6
+        x = width
+        for button in reversed(right):
+            button.setVisible(button in active)
+            if button in active:
+                x -= button.width() + 4
+                button.move(x, 5)
+        self._more_btn.setVisible(more)
+        if more:
+            self._more_btn.setGeometry(max(0, x - 28), 4, min(24, width), 24)
 
     def _position_scene_diff_label(self) -> None:
         self._status_layout.invalidate()
@@ -696,13 +837,27 @@ class OverlayWindow(QWidget):
     def _open_voice(self):
         if self._voice_window is None:
             from voice_window import VoiceWindow
-            self._voice_window = VoiceWindow(self._translator, self._screenshot_service.audio_target)
+            self._voice_window = VoiceWindow(
+                self._translator, self._screenshot_service.audio_target,
+                get_bounds=self._screenshot_service.game_bounds,
+            )
         else:
             self._voice_window.target_changed()
         self._voice_window.showNormal()
         self._voice_window.raise_()
 
+    def _update_target(self):
+        pid = getattr(self._screenshot_service, "selected_pid", None)
+        bound = isinstance(pid, int) and pid > 0
+        self._window_btn.setText("已选窗口 ▾" if bound else "选择游戏窗口")
+        self._window_btn.setToolTip(
+            f"当前进程 PID {pid}，点击更换游戏窗口" if bound
+            else "先选游戏窗口，再识屏或开启语音字幕。不会注入模拟器。"
+        )
+
     def voice_target_changed(self):
+        self._update_target()
+        self._position_top_buttons()
         if self._voice_window is not None:
             self._voice_window.target_changed()
 
@@ -723,6 +878,42 @@ class OverlayWindow(QWidget):
     def update_game_title(self) -> None:
         title = self._cfg.game_title.strip()
         self.setWindowTitle("VNTL 日译中" + (f" · {title}" if title else ""))
+
+        if hasattr(self, "_profile_btn"):
+            text = f"记忆 · {title}" if title else "选择作品"
+            short = self._profile_btn.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, 110)
+            self._profile_btn.setText(short.replace("&", "&&") + " ▾")
+            self._profile_btn.setToolTip(f"当前记忆为「{title or '未命名'}」。切换作品后需重选游戏窗口。")
+
+    def _show_profiles(self):
+        if self._profile_popup is not None:
+            self._profile_popup.deleteLater()
+        popup = self._profile_popup = _ContextPopup(self)
+        # All profiles are available in the scrollable settings combo.
+        titles = sorted(set(self._cfg.profiles) | {self._cfg.game_title}, key=str.casefold)
+        for name in titles[:10]:
+            label = popup.fontMetrics().elidedText(name or "未命名", Qt.TextElideMode.ElideRight, 280)
+            current = name == self._cfg.game_title
+            item = popup.add_action(("✓  " if current else "    ") + label.replace("&", "&&"),
+                                    lambda checked=False, title=name: self._select_profile(title))
+            item.setEnabled(not current)
+            item.setToolTip(name)
+        popup.add_separator()
+        popup.add_action("全部作品 / 新建…", self._open_settings)
+        anchor = self._profile_btn if self._profile_btn.isVisible() else self._more_btn
+        popup.popup_at(anchor.mapTo(self, anchor.rect().bottomLeft()) + QPoint(0, 4))
+
+    def _select_profile(self, title):
+        cfg = self._cfg
+        if self.is_busy or title == cfg.game_title or title not in cfg.profiles:
+            return
+        cfg.profiles[cfg.game_title] = {"notes": cfg.game_notes, "terms": cfg.glossary}
+        cfg.game_title = title
+        cfg.game_notes = cfg.profiles[title].get("notes", "")
+        cfg.glossary = cfg.profiles[title].get("terms", "")
+        # Reuse the normal save path, including rollback if the story is unreadable.
+        self._save_fn(cfg)
+        self.update_game_title()
 
     def set_observation_status(self, text: str) -> None:
         """Report background work without changing subtitles or foreground busy state."""
@@ -761,7 +952,7 @@ class OverlayWindow(QWidget):
     def set_busy(self, busy: bool) -> None:
         self.is_busy = busy
         for widget in (self._capture_btn, self._window_btn, self._gear_btn,
-                       self._ctx_popup, self._retry_btn,
+                       self._ctx_popup, self._retry_btn, self._profile_btn,
                        self._translation_mode_btn, self._observation_btn):
             widget.setEnabled(not busy)
 
@@ -865,12 +1056,11 @@ class OverlayWindow(QWidget):
             )
         self._retry_btn.setEnabled(True)
         self._position_top_buttons()
-        self._retry_btn.show()
 
     def hide_retry_button(self) -> None:
         """Hide the ↻ retry button and clear any pending retry."""
-        self._retry_btn.hide()
         self._retry_fn = None
+        self._position_top_buttons()
 
     def set_scene_describe_error(self) -> None:
         """Turn the Δ label red to signal a describe_scene failure."""
@@ -960,11 +1150,20 @@ class OverlayWindow(QWidget):
             label.ensurePolished()
             height = max(0, label.heightForWidth(width)) if label.text() else 0
             heights.append(height)
-            if label.minimumHeight() != height or label.maximumHeight() != height:
-                label.setFixedHeight(height)
+            # A fixed minimum would feed the old height into QLabel.heightForWidth
+            # and keep a phantom scrollbar after making a narrow overlay wide.
+            if label.maximumHeight() != height:
+                label.setMaximumHeight(height)
         total = sum(heights) + self._subtitle_layout.spacing()
         if self._subtitle_container.minimumHeight() != total:
             self._subtitle_container.setMinimumHeight(total)
+
+        # At compact sizes the original can occupy the entire viewport. Start
+        # at the first translated line, or fit both if there is enough space.
+        viewport = self._subtitle_scroll.viewport()
+        if self.width() < 510 or self.height() < 150:
+            top = min(total - viewport.height(), heights[0] + self._subtitle_layout.spacing())
+            self._subtitle_scroll.verticalScrollBar().setValue(max(0, top))
 
     # ------------------------------------------------------------------
     # Right-click context menu
@@ -1134,11 +1333,42 @@ class OverlayWindow(QWidget):
     # Dragging
     # ------------------------------------------------------------------
 
+    def _resize_edges(self, pos: QPoint):
+        edges = Qt.Edge(0)
+        if pos.x() < 4:
+            edges |= Qt.Edge.LeftEdge
+        elif pos.x() >= self.width() - 4:
+            edges |= Qt.Edge.RightEdge
+        if pos.y() < 4:
+            edges |= Qt.Edge.TopEdge
+        elif pos.y() >= self.height() - 4:
+            edges |= Qt.Edge.BottomEdge
+        return edges
+
+    def _edge_cursor(self, edges):
+        if edges in (Qt.Edge.LeftEdge | Qt.Edge.TopEdge, Qt.Edge.RightEdge | Qt.Edge.BottomEdge):
+            shape = Qt.CursorShape.SizeFDiagCursor
+        elif edges in (Qt.Edge.RightEdge | Qt.Edge.TopEdge, Qt.Edge.LeftEdge | Qt.Edge.BottomEdge):
+            shape = Qt.CursorShape.SizeBDiagCursor
+        elif edges & (Qt.Edge.LeftEdge | Qt.Edge.RightEdge):
+            shape = Qt.CursorShape.SizeHorCursor
+        elif edges:
+            shape = Qt.CursorShape.SizeVerCursor
+        else:
+            shape = Qt.CursorShape.ArrowCursor
+        for surface in (self, self._background_layer):
+            if surface is not None and surface.cursor().shape() != shape:
+                surface.setCursor(shape)
+
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.RightButton:
             self._ctx_popup.popup_at(event.pos())
             return
         if event.button() == Qt.MouseButton.LeftButton:
+            edges = self._resize_edges(event.pos())
+            if edges:
+                self._grip.begin(edges, event)
+                return
             handle = self.windowHandle()
             if handle and handle.startSystemMove():
                 self._drag_pos = None
@@ -1147,13 +1377,18 @@ class OverlayWindow(QWidget):
             self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
 
     def mouseMoveEvent(self, event) -> None:
-        # Only reached on X11 fallback (Wayland move is handled by the compositor)
-        if self._drag_pos and event.buttons() & Qt.MouseButton.LeftButton:
+        if self._grip.edges:
+            self._grip.drag(event)
+        elif self._drag_pos and event.buttons() & Qt.MouseButton.LeftButton:
             self.move(event.globalPosition().toPoint() - self._drag_pos)
+        elif not event.buttons():
+            self._edge_cursor(self._resize_edges(event.pos()))
 
     def mouseReleaseEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             self._drag_pos = None
+            self._grip.edges = Qt.Edge(0)
+            self._edge_cursor(self._resize_edges(event.pos()))
 
     def moveEvent(self, event) -> None:
         super().moveEvent(event)

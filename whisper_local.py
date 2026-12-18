@@ -80,6 +80,28 @@ def available() -> bool:
     return os.name == "nt" and c.sizeof(c.c_void_p) == 8 and installed(model_dir(), check_hash=False)
 
 
+def low_commit_memory() -> bool:
+    """Avoid exhausting Windows commit while a large game/emulator is loaded.
+
+    Check after CPU ASR loads. The CUDA path needed about 1.7 GiB more commit
+    in testing. Leave some headroom for the game and native decoding buffers.
+    """
+    if os.name != "nt":
+        return False
+
+    class MemoryStatus(c.Structure):
+        _fields_ = [("size", c.c_uint32), ("load", c.c_uint32),
+                    ("total_phys", c.c_uint64), ("avail_phys", c.c_uint64),
+                    ("total_commit", c.c_uint64), ("avail_commit", c.c_uint64),
+                    ("total_vm", c.c_uint64), ("avail_vm", c.c_uint64), ("extended", c.c_uint64)]
+
+    status = MemoryStatus(size=c.sizeof(MemoryStatus))
+    query = c.WinDLL("kernel32").GlobalMemoryStatusEx
+    query.argtypes = [c.POINTER(MemoryStatus)]
+    query.restype = c.c_int
+    return bool(query(c.byref(status))) and status.avail_commit < 3 * 1024 ** 3
+
+
 # By-value structs from ggml-org/whisper.cpp v1.9.2 include/whisper.h.
 # Keep the version, DLL hashes and layout checks in sync when upgrading.
 I, P, B, F, S, Z = c.c_int, c.c_void_p, c.c_bool, c.c_float, c.c_char_p, c.c_size_t

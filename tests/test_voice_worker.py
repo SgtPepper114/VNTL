@@ -138,7 +138,7 @@ class SpeechTests(unittest.TestCase):
         self.engine.whisper = Mock(silence_fingerprint="無音の出力")
         self.assertEqual(self.engine._recognize(np.zeros(voice.RATE)), "再認識")
         self.engine.whisper.recognize.assert_not_called()
-        for output in ("", "無音の出力", "繰り返す" * 4, "あ" * 100):
+        for output in ("", "……", "無音の出力", "繰り返す" * 4, "あ" * 100):
             self.engine.whisper.recognize.return_value = output
             self.assertEqual(self.engine._recognize(np.zeros(voice.RATE * 4)), "再認識")
         self.engine.whisper.recognize.return_value = "長いセリフ"

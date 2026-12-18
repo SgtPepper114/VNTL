@@ -147,6 +147,34 @@ class ScreenshotService:
             return self._audio_target
         return None
 
+    def game_bounds(self):
+        """Return the live client in Qt coordinates without grabbing any pixels."""
+        from PyQt6.QtCore import QRect
+        from PyQt6.QtGui import QGuiApplication
+
+        if not self.audio_target():
+            return None
+        hwnd = _find_game_window(self._pid)
+        if not hwnd or _window_is_minimized(hwnd):
+            return None
+        bounds = _client_screen_rect(hwnd)
+        if not bounds:
+            return None
+        # Windows keeps monitor origins in native coordinates even in a mixed
+        # DPI desktop. Scale the offsets within the monitor, not its origin.
+        x, y, width, height = bounds
+        best, result = 0, None
+        for screen in QGuiApplication.screens():
+            g, scale = screen.geometry(), screen.devicePixelRatio()
+            native = QRect(g.x(), g.y(), round(g.width() * scale), round(g.height() * scale))
+            overlap = native.intersected(QRect(x, y, width, height))
+            area = overlap.width() * overlap.height()
+            if area > best:
+                best = area
+                result = QRect(g.x() + round((x - g.x()) / scale), g.y() + round((y - g.y()) / scale),
+                               round(width / scale), round(height / scale))
+        return result
+
     def set_pid(self, pid: Optional[int]) -> None:
         if pid is not None and (not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0):
             raise ValueError("游戏进程 ID 必须是正整数。")

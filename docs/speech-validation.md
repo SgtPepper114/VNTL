@@ -1,5 +1,7 @@
 # 日语语音字幕实测
 
+当前版的游戏语音、翻译费用、首句等待和可选的单句复听见 [FGO 语音实测](fgo-speech.md)。下文保留早期 0.38 秒实时断句的基线。新版默认停顿为 0.58 秒，文件模式不变。
+
 2026-12-18，在 Windows x64 上用 [Google FLEURS 日语测试集](https://huggingface.co/datasets/google/fleurs/tree/main/data/ja_jp)对比本地识别。模型对照不访问翻译服务。以下分开测量录音转写、进程隔离和翻译导出。
 
 ## 同一批录音的模型对照

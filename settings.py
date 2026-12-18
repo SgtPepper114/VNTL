@@ -395,7 +395,20 @@ class SettingsDialog(QDialog):
         self._game_title_edit.setMaxLength(GAME_TITLE_MAX_LENGTH)
         self._game_title_edit.setPlaceholderText("填写当前正在玩的作品名称，可留空")
         self._game_title_edit.setText(normalize_game_text(self._cfg.game_title, GAME_TITLE_MAX_LENGTH))
-        parent.addWidget(self._game_title_edit)
+        title_row = QHBoxLayout()
+        title_row.addWidget(self._game_title_edit, 1)
+        self._saved_titles = QComboBox()
+        self._saved_titles.setFixedWidth(154)
+        self._saved_titles.addItem("切换已有作品…")
+        for title in sorted(set(self._cfg.profiles) | {self._cfg.game_title}, key=str.casefold):
+            self._saved_titles.addItem(title or "未命名", title)
+        self._saved_titles.view().setMinimumWidth(235)
+        self._saved_titles.activated.connect(self._choose_saved_title)
+        title_row.addWidget(self._saved_titles)
+        new_title = QPushButton("新建作品")
+        new_title.clicked.connect(self._new_title)
+        title_row.addWidget(new_title)
+        parent.addLayout(title_row)
 
         parent.addWidget(QLabel("补充说明（可选）："))
         self._game_notes_edit = QTextEdit()
@@ -429,11 +442,21 @@ class SettingsDialog(QDialog):
             "已经显示的译文不会自动修改；点击 ↻ 可按新偏好重新翻译当前已识别的日文。\n\n"
             "游戏资料会用于识屏、翻译和剧情摘要，但不覆盖画面原文或算作已读剧情；"
             "模型仍以当前画面及已读内容为依据，不凭作品知识补写剧情。\n\n"
-            "保存新名称会切换至该作品独立的剧情记忆、说明和术语。输入原名可切回。"
+            "保存新名称会切换至该作品独立的剧情记忆、说明和术语。可在浮窗左下角直接切回。"
             "换作品后需重新选择游戏窗口。同一作品的不同路线可单独命名。术语最多保存 32000 字。"
         )
         instructions.setWordWrap(True)
         parent.addWidget(instructions)
+
+    def _choose_saved_title(self, index):
+        if index > 0:
+            self._game_title_edit.setText(self._saved_titles.itemData(index))
+            self._saved_titles.setCurrentIndex(0)
+
+    def _new_title(self):
+        self._game_title_edit.clear()
+        self._game_title_edit.setFocus()
+        self._game_title_edit.setPlaceholderText("输入新名称，保存后切换作品记忆")
 
     def _switch_profile(self, title):
         title = title.strip()

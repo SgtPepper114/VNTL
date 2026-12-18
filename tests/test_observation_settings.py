@@ -139,6 +139,19 @@ class ObservationSettingsTests(unittest.TestCase):
         self.addCleanup(self.overlay.close)
         self.addCleanup(self.dialog.close)
 
+    def test_profile_dropdown_previews_saved_notes_without_touching_config(self):
+        dialog = self.dialog
+        dialog._profiles["FGO"] = {"notes": "JP", "terms": "A=B"}
+        combo = dialog._saved_titles
+        combo.addItem("FGO", "FGO")
+        combo.activated.emit(combo.findData("FGO"))
+        self.assertEqual(dialog._game_title_edit.text(), "FGO")
+        self.assertEqual(dialog._game_notes_edit.toPlainText(), "JP")
+        self.assertEqual(dialog._terms.toPlainText(), "A=B")
+        dialog._new_title()
+        self.assertEqual(dialog._game_title_edit.text(), "")
+        self.saved.assert_not_called()
+
     def edit(self):
         self.dialog._translation_mode_combo.setCurrentIndex(
             self.dialog._translation_mode_combo.findData("auto"))
@@ -304,22 +317,32 @@ class ObservationOverlayTests(unittest.TestCase):
         self.overlay.set_busy(False)
         self.assertTrue(self.overlay._capture_btn.isEnabled())
 
-    def test_minimum_width_controls_do_not_overlap_and_status_stays_below_subtitles(self):
-        self.overlay.resize(self.overlay.minimumWidth(), 150)
+    def test_compact_controls_do_not_overlap_and_status_stays_below_subtitles(self):
         self.overlay.set_observation_status("后台状态" * 100)
+        self.overlay.show_retry_button(Mock())
         self.overlay.show()
-        for _ in range(5):
-            self.app.processEvents()
-        controls = [self.overlay._capture_btn, self.overlay._window_btn,
+        controls = [self.overlay._capture_btn, self.overlay._voice_btn, self.overlay._window_btn,
                     self.overlay._translation_mode_btn, self.overlay._observation_btn,
-                    self.overlay._retry_btn, self.overlay._context_btn,
+                    self.overlay._more_btn, self.overlay._retry_btn, self.overlay._context_btn,
                     self.overlay._backlog_btn, self.overlay._gear_btn,
                     self.overlay._minimize_btn, self.overlay._exit_btn]
-        for left, right in zip(controls, controls[1:]):
-            self.assertLess(left.geometry().right(), right.geometry().left())
-        self.assertEqual(self.overlay.width(), self.overlay.minimumWidth())
-        self.assertGreater(self.overlay._observation_status_label.geometry().top(),
-                           self.overlay._subtitle_scroll.geometry().bottom())
+        for width in (700, 510, 430, 300, 168, 700):
+            with self.subTest(width=width):
+                self.overlay.resize(width, 150)
+                for _ in range(5):
+                    self.app.processEvents()
+                visible = [control for control in controls if control.isVisible()]
+                for left, right in zip(visible, visible[1:]):
+                    self.assertLess(left.geometry().right(), right.geometry().left())
+                self.assertEqual(self.overlay.width(), width)
+                self.assertTrue(self.overlay._footer.isVisible())
+                self.assertGreater(self.overlay._footer.geometry().top(),
+                                   self.overlay._subtitle_scroll.geometry().bottom())
+                self.assertTrue(self.overlay._capture_btn.isVisible())
+                if width == 168:
+                    self.assertTrue(self.overlay._more_btn.isVisible())
+                elif width == 700:
+                    self.assertEqual(visible, [b for b in controls if b != self.overlay._more_btn])
 
     def test_context_viewer_distinguishes_pending_text_and_scene_only_records(self):
         from context_manager import DialogueLine

@@ -5,6 +5,7 @@ with the OCR runtime. The worker loads no game profiles or API credentials.
 """
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from fractions import Fraction
 import hashlib
@@ -132,10 +133,25 @@ def ensure_models(directory, stop, emit, model="sensevoice"):
 def create_engine(directory, emit, model="sensevoice", *, live=True):
     import sherpa_onnx as sherpa
 
+    if model in ("reazon", "whisper"):
+        from speech_models import create_reazon
+        recognizer = create_reazon(directory / "reazon-k2-v2")
+        if model == "whisper":
+            from whisper_local import low_commit_memory
+            if low_commit_memory():
+                emit("status", text="系统可用内存不足，使用本地 CPU 听写", stage="cpu_only")
+                model = "reazon"
+    else:
+        recognizer = sherpa.OfflineRecognizer.from_sense_voice(
+            model=str(directory / MODEL.name), tokens=str(directory / TOKENS.name),
+            language="ja", use_itn=True, num_threads=4)
+
     config = sherpa.VadModelConfig()
     config.silero_vad.model = str(directory / SILERO.name)
     long_file = model == "whisper" and not live
-    config.silero_vad.min_silence_duration = .9 if long_file else .38
+    # Let short pauses stay in the same translation, while previews keep
+    # updating independently. Preserve the existing file-mode thresholds.
+    config.silero_vad.min_silence_duration = .58 if live else (.9 if long_file else .38)
     config.silero_vad.min_speech_duration = .18
     # Files can wait for longer phrases. Keep the real-time caption latency
     # guard short and use the same silence boundary for both.
@@ -143,13 +159,6 @@ def create_engine(directory, emit, model="sensevoice", *, live=True):
     config.silero_vad.window_size = WINDOW
     config.sample_rate = RATE
     vad = sherpa.VoiceActivityDetector(config, buffer_size_in_seconds=30)
-    if model in ("reazon", "whisper"):
-        from speech_models import create_reazon
-        recognizer = create_reazon(directory / "reazon-k2-v2")
-    else:
-        recognizer = sherpa.OfflineRecognizer.from_sense_voice(
-            model=str(directory / MODEL.name), tokens=str(directory / TOKENS.name),
-            language="ja", use_itn=True, num_threads=4)
     if model == "whisper":
         from whisper_local import create_whisper
         emit("status", text="正在加载本地 Whisper Turbo…", stage="gpu_init")
@@ -158,12 +167,53 @@ def create_engine(directory, emit, model="sensevoice", *, live=True):
         except Exception as exc:
             raise SpeechError("无法启动 Whisper，请检查本地模型和 NVIDIA 显卡，或改用 CPU 识别。") from exc
         emit("status", text="Whisper Turbo 已就绪", stage="ready")
-        return SpeechEngine(vad, recognizer, emit, max_seconds=7 if live else 20, whisper=whisper)
-    return SpeechEngine(vad, recognizer, emit, max_seconds=7 if live else 12)
+        return SpeechEngine(vad, recognizer, emit, max_seconds=7 if live else 20, whisper=whisper, live=live)
+    return SpeechEngine(vad, recognizer, emit, max_seconds=7 if live else 12, live=live)
+
+
+class _LiveAudio:
+    """A short window of already received samples on the VAD clock.
+
+    Music can mask the first syllables until the detector fires. Recover them
+    without stretching cue timestamps or waiting for future audio.
+    """
+    BEFORE = int(.8 * RATE)
+    AFTER = int(.1 * RATE)
+
+    def __init__(self):
+        self.blocks = deque()
+        self.used_until = 0
+
+    def append(self, start, samples):
+        # Own PyAV frame views for the lifetime of the ring.
+        self.blocks.append((start, samples.copy()))
+        cutoff = start + len(samples) - 10 * RATE
+        while self.blocks and self.blocks[0][0] + len(self.blocks[0][1]) <= cutoff:
+            self.blocks.popleft()
+
+    def span(self, start, end, *, commit=False):
+        import numpy as np
+        lo = max(start - self.BEFORE, self.used_until)
+        hi = end + self.AFTER if commit else end
+        if hi <= lo:
+            return None
+        chunks = [block[max(0, lo - at):hi - at] for at, block in self.blocks
+                  if at < hi and at + len(block) > lo]
+        if not chunks:
+            return None
+        if commit:
+            at, last = self.blocks[-1]
+            self.used_until = min(at + len(last), hi)
+        return np.concatenate(chunks)
 
 
 class SpeechEngine:
-    def __init__(self, vad, recognizer, emit, *, max_seconds=7, whisper=None):
+    def __init__(self, vad, recognizer, emit, *, max_seconds=7, whisper=None, live=False):
+        self._live = _LiveAudio() if live else None
+        self._partial = ""
+        self._next_preview = 0
+        self._gpu_failed = False
+        self.review_buffer = False
         self.whisper = whisper
         self.max_seconds = max_seconds
         self.vad = vad
@@ -181,6 +231,8 @@ class SpeechEngine:
                 self.finish()
                 self.vad.reset()
             self.origin = self.position = pts or 0
+        if self._live is not None:
+            self._live.append(self.position, samples)
         self.position += len(samples)
         self.vad.accept_waveform(samples)
         self.voiced = self.voiced + len(samples) if self.vad.is_speech_detected() else 0
@@ -189,26 +241,74 @@ class SpeechEngine:
             self.vad.flush()
             self.voiced = 0
         self._drain()
+        if self._live is not None:
+            self._preview()
+
+    def _preview(self):
+        # Drafts are UI-only. Never queue them for translation, history or SRT.
+        if not self.voiced:
+            self._next_preview = 0
+            if self._partial:
+                self.emit("partial", text="")
+                self._partial = ""
+            return
+        if self.voiced < (self._next_preview or int(.68 * RATE)):
+            return
+        self._next_preview = self.voiced + RATE
+        seg = self.vad.current_segment
+        samples = self._live.span(self.origin + seg.start, self.position)
+        if samples is not None and len(samples) >= int(.55 * RATE):
+            text = self._cpu(samples)
+            if text and text != self._partial and any(c.isalnum() for c in text):
+                self.emit("partial", text=text)
+                self._partial = text
 
     def finish(self):
         self.vad.flush()
         self.voiced = 0
         self._drain()
+        if self._live is not None:
+            self._preview()
+            self._live = _LiveAudio()
 
     def close(self):
         if self.whisper is not None:
             self.whisper.close()
             self.whisper = None
 
-    def _recognize(self, samples):
-        # Turbo sometimes generates long repeats or boilerplate on fragments.
-        # Short speech and rejected results go through the Japanese transducer.
-        if self.whisper is not None and len(samples) >= RATE * 3:
-            text = self.whisper.recognize(samples).strip()
-            if (text and text != self.whisper.silence_fingerprint
-                    and len(text) <= 14 * len(samples) / RATE + 8
-                    and not re.search(r"(.{3,32})\1{3,}", text)):
-                return text
+    def _plausible(self, text, length):
+        if (not any(c.isalnum() for c in text) or text == self.whisper.silence_fingerprint
+                or len(text) > 14 * length / RATE + 8 or re.search(r"(.{3,32})\1{3,}", text)):
+            return False
+        # A detailed CPU preview followed by just a few GPU tokens is often
+        # a hallucinated title. Don't compare exact spelling between models.
+        draft = sum(c.isalnum() for c in self._partial)
+        return draft < 10 or sum(c.isalnum() for c in text) >= .55 * draft
+
+    def _recognize(self, samples, core=None):
+        # Padding alone must never turn a short interjection into a GPU decode.
+        duration = len(samples) if core is None else len(core)
+        if self.whisper is not None and not self._gpu_failed and duration >= RATE * 3:
+            try:
+                text = self.whisper.recognize(samples).strip()
+                if self._plausible(text, len(samples)):
+                    return text
+                if core is not None and len(samples) > duration:
+                    text = self.whisper.recognize(core).strip()
+                    if self._plausible(text, duration):
+                        return text
+            except (RuntimeError, OSError, MemoryError):
+                # Keep the original loopback handle and the in-flight utterance.
+                self._gpu_failed = True
+                failed, self.whisper = self.whisper, None
+                try:
+                    failed.close()
+                except (OSError, RuntimeError, MemoryError):
+                    pass
+                self.emit("status", text="Whisper 识别中断，继续使用本地 CPU 听写", stage="cpu_only")
+        return self._cpu(samples)
+
+    def _cpu(self, samples):
         stream = self.recognizer.create_stream()
         stream.accept_waveform(RATE, samples)
         self.recognizer.decode_stream(stream)
@@ -227,9 +327,20 @@ class SpeechEngine:
             end = round((begin + len(samples)) * 1000 / RATE)
             if end - start < 150:
                 continue
-            text = self._recognize(samples)
+            padded = None
+            if self._live is not None:
+                padded = self._live.span(begin, begin + len(samples), commit=True)
+            text = self._recognize(padded, samples) if padded is not None else self._recognize(samples)
             if text and any(c.isalnum() for c in text):
-                self.emit("cue", start=start, end=end, text=text)
+                self._partial = ""
+                fields = {}
+                if self.review_buffer and padded is not None and 0 < len(padded) <= RATE * 10:
+                    # Opted-in process audio only. Never send the surrounding rolling buffer.
+                    import base64
+                    import numpy as np
+                    pcm = np.rint(np.clip(padded, -1., 1.) * 32767).astype("<i2")
+                    fields["audio"] = base64.b64encode(pcm).decode("ascii")
+                self.emit("cue", start=start, end=end, text=text, **fields)
                 self.last_end = end
 
 
@@ -437,6 +548,11 @@ def run(args, stop, emit):
         if len(args) < 3 or args[1] not in ("sensevoice", "reazon", "whisper"):
             raise SpeechError("无效的日语识别模型。")
         model, args = args[1], args[2:]
+    review_buffer = args[:1] == ["--review-buffer"]
+    if review_buffer:
+        args = args[1:]
+        if args[:1] != ["--process"]:
+            raise SpeechError("单句复听仅支持所选应用。")
     live = args == ["--live"]
     target = None
     if len(args) == 3 and args[0] == "--process":
@@ -470,6 +586,8 @@ def run(args, stop, emit):
     emit("status", text="正在加载本地语音识别…")
     engine = create_engine(MODEL_DIR, emit, model, live=live or target is not None)
     try:
+        if review_buffer and target is not None:
+            engine.review_buffer = True
         _transcribe(args, engine, target, live, stop, emit)
     finally:
         engine.close()
@@ -493,6 +611,8 @@ def _transcribe(args, engine, target, live, stop, emit):
 
 
 def main(args: list[str]) -> int:
+    # Small NumPy audio buffers need no idle BLAS thread pool alongside a game.
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
     stop = threading.Event()
     stdout = _pipe_fd(True)
     if stdout is None:
