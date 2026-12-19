@@ -36,6 +36,7 @@ from config import (
 )
 from translator import _SYSTEM_PROMPT, _SUMMARIZE_SYSTEM, _DESCRIBE_SYSTEM
 from controller_binding import binding_label, normalize_binding
+from shortcut_keys import DEFAULT_SCREEN, DEFAULT_VOICE, TOGGLE_VISIBLE, normalize_shortcut
 
 
 def _slider_to_threshold(pos: int) -> float:
@@ -229,7 +230,7 @@ _STYLE = f"""
     QTabBar::tab {{
         background-color: #1e1e26;
         color: #aaaacc;
-        padding: 6px 18px;
+        padding: 6px 12px;
         border: 1px solid #3a3a4a;
         border-bottom: none;
         border-top-left-radius: 4px;
@@ -360,7 +361,7 @@ class SettingsDialog(QDialog):
         root.setSpacing(8)
         root.setContentsMargins(18, 16, 18, 16)
 
-        tabs = QTabWidget()
+        tabs = self._tabs = QTabWidget()
 
         for title, builder in [
             ("游戏",     self._build_game),
@@ -368,6 +369,7 @@ class SettingsDialog(QDialog):
             ("外观",     self._build_appearance),
             ("接口与模型", self._build_models_and_apis),
             ("手柄",     self._build_controller),
+            ("快捷键",   self._build_hotkeys),
             ("上下文",   self._build_context),
             ("提示词",   self._build_prompts),
         ]:
@@ -383,6 +385,8 @@ class SettingsDialog(QDialog):
             scroll.setFrameShape(QFrame.Shape.NoFrame)
             scroll.setWidget(page)
             tabs.addTab(scroll, title)
+            if builder == self._build_hotkeys:
+                self._hotkey_page = scroll
 
         root.addWidget(tabs)
         root.addWidget(_separator())
@@ -484,6 +488,84 @@ class SettingsDialog(QDialog):
             finally:
                 self._game_notes_edit.blockSignals(False)
         self._game_notes_count_label.setText(f"{len(text)} / {GAME_NOTES_MAX_LENGTH} 字")
+
+    def _build_hotkeys(self, parent: QVBoxLayout) -> None:
+        parent.addWidget(_section_header("全局翻译快捷键"))
+        hint = QLabel("游戏在前台时也能使用。选择「单键」可直接用 F1–F11，字母和数字须搭配 Ctrl 或 Alt。")
+        hint.setWordWrap(True)
+        parent.addWidget(hint)
+
+        # A picker can edit keys already registered with Windows without
+        # invoking them or temporarily releasing the existing shortcuts.
+        self._hotkey_pickers = {}
+        for action, title, detail in (
+            ("screen", "识屏翻译", "翻译所选窗口的当前画面，已预译的台词直接显示中文。"),
+            ("voice", "语音点译", "触发字幕条的「译这句」，不打开自动翻译，也不发送原声。"),
+        ):
+            parent.addWidget(_separator())
+            row = QHBoxLayout()
+            row.addWidget(QLabel(title), 1)
+            modifier = QComboBox()
+            modifier.setAccessibleName(title + "修饰键")
+            modifier.addItem("单键", "")
+            for name in ("Ctrl", "Alt", "Shift", "Ctrl+Alt", "Ctrl+Shift", "Alt+Shift", "Ctrl+Alt+Shift"):
+                modifier.addItem(name, name)
+            key = QComboBox()
+            key.setAccessibleName(title + "主键")
+            key.addItems([f"F{i}" for i in range(1, 12)] + list("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"))
+            row.addWidget(modifier)
+            row.addWidget(QLabel("+"))
+            row.addWidget(key)
+            parent.addLayout(row)
+            note = QLabel(detail)
+            note.setWordWrap(True)
+            note.setStyleSheet("color: #b2b9ce;")
+            parent.addWidget(note)
+            self._hotkey_pickers[action] = modifier, key
+
+        parent.addWidget(_separator())
+        parent.addWidget(QLabel(f"显示或隐藏浮窗固定使用 {TOGGLE_VISIBLE}。"))
+        self._hotkey_error = QLabel()
+        self._hotkey_error.setTextFormat(Qt.TextFormat.PlainText)
+        self._hotkey_error.setStyleSheet("color: #ffb284;")
+        self._hotkey_error.setWordWrap(True)
+        parent.addWidget(self._hotkey_error)
+        self._hotkey_reset = QPushButton("恢复默认快捷键")
+        self._hotkey_reset.setStyleSheet(_BTN_ACTION)
+        self._hotkey_reset.setAutoDefault(False)
+        self._hotkey_reset.clicked.connect(lambda: self._set_hotkeys(DEFAULT_SCREEN, DEFAULT_VOICE))
+        parent.addWidget(self._hotkey_reset, 0, Qt.AlignmentFlag.AlignLeft)
+        self._set_hotkeys(self._cfg.screen_hotkey, self._cfg.voice_hotkey)
+        for widgets in self._hotkey_pickers.values():
+            for combo in widgets:
+                combo.currentIndexChanged.connect(self._validate_hotkeys)
+
+    def _set_hotkeys(self, screen: str, voice: str) -> None:
+        for action, value in (("screen", screen), ("voice", voice)):
+            modifier, key = self._hotkey_pickers[action]
+            prefix, _, letter = value.rpartition("+")
+            modifier.setCurrentIndex(modifier.findData(prefix))
+            key.setCurrentIndex(key.findText(letter))
+        self._validate_hotkeys()
+
+    def _validate_hotkeys(self) -> tuple[str, str] | None:
+        def read(action):
+            modifier, key = self._hotkey_pickers[action]
+            if modifier.currentIndex() < 0 or key.currentIndex() < 0:
+                return ""
+            return "+".join(filter(None, (modifier.currentData(), key.currentText())))
+
+        screen, voice = read("screen"), read("voice")
+        if TOGGLE_VISIBLE in (screen, voice):
+            issue = f"{TOGGLE_VISIBLE} 已用于显示或隐藏浮窗，请换一个快捷键。"
+        elif not normalize_shortcut(screen) or not normalize_shortcut(voice):
+            issue = "字母或数字须搭配 Ctrl 或 Alt。单键或只搭配 Shift 时请选择 F1–F11。"
+        elif screen == voice:
+            issue = "识屏翻译和语音点译不能使用相同的快捷键。"
+        else:
+            issue = ""
+        self._hotkey_error.setText(issue)
+        return None if issue else (screen, voice)
 
     def _build_controller(self, parent: QVBoxLayout) -> None:
         self._controller_service = getattr(self._overlay, "controller_service", None)
@@ -1380,6 +1462,18 @@ class SettingsDialog(QDialog):
         self._overlay.apply_appearance(self._cfg.overlay)
 
     def _on_save(self) -> None:
+        keys = self._validate_hotkeys()
+        if keys is None:
+            self._tabs.setCurrentWidget(self._hotkey_page)
+            return
+        if keys != (self._cfg.screen_hotkey, self._cfg.voice_hotkey):
+            checker = getattr(self._overlay, "try_set_hotkeys", None)
+            failure = checker(*keys) if callable(checker) else ""
+            if isinstance(failure, str) and failure:
+                self._hotkey_error.setText(failure)
+                self._tabs.setCurrentWidget(self._hotkey_page)
+                return
+            self._cfg.screen_hotkey, self._cfg.voice_hotkey = keys
         self._finish_controller_edit()
         self._cfg.game_title = normalize_game_text(self._game_title_edit.text(), GAME_TITLE_MAX_LENGTH)
         self._cfg.game_notes = normalize_game_text(self._game_notes_edit.toPlainText(), GAME_NOTES_MAX_LENGTH)

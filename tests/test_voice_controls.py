@@ -163,6 +163,58 @@ class LiveCaptionControls(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.w._zh.isHidden())
         self.api.translate_caption.assert_awaited_once()
 
+    async def test_shortcut_waits_for_current_draft_and_ignores_repeated_presses(self):
+        self.start()
+        self.cue("前")
+        self.w._event(dict(type="partial", text="途"))
+        self.w.translate_visible_caption()
+        self.w.translate_visible_caption()
+        self.w._event(dict(type="partial", text="途中"))
+        self.assertEqual(self.w._one.text(), "待定稿")
+        self.assertIsNone(self.w._task)
+        self.cue("今の台詞")
+        self.w.translate_visible_caption()
+        await self.w._task
+        self.w.translate_visible_caption()
+        self.cue("次")
+        self.assertIsNone(self.w._task)
+        self.api.translate_caption.assert_awaited_once_with("今の台詞", [], game=True)
+        self.api.review_voice.assert_not_called()
+        self.assertEqual([c.zh for c in self.w._cues], ["", "你好", ""])
+        self.assertFalse(self.w._translate.isChecked())
+
+    async def test_shortcut_never_arms_a_future_sentence_or_sends_a_discarded_draft(self):
+        self.start()
+        self.w.translate_visible_caption()
+        self.cue("前")
+        self.w._preview("取消")
+        self.w.translate_visible_caption()
+        self.w._preview("")
+        self.cue("次")
+        self.assertIsNone(self.w._task)
+        self.w._preview("聞き取り中")
+        self.w.translate_visible_caption()
+        self.w._stop.click()
+        self.cue("停止")
+        self.assertIsNone(self.w._task)
+        self.api.translate_caption.assert_not_called()
+
+    async def test_shortcut_only_translates_the_visible_current_line_and_never_opens_voice(self):
+        self.start()
+        self.cue("前")
+        self.cue("今")
+        self.w.hide()
+        self.w.translate_visible_caption()
+        self.assertFalse(self.w.isVisible())
+        self.assertIsNone(self.w._task)
+        self.w.show()
+        self.w.translate_visible_caption()
+        self.w.translate_visible_caption()
+        await self.w._task
+        self.api.translate_caption.assert_awaited_once_with("今", [], game=True)
+        self.assertFalse(self.w._translate.isChecked())
+        self.assertEqual(self.w._zh.text(), "你好")
+
     async def test_click_history_translates_only_explicit_row_during_live_listening(self):
         self.start()
         self.cue("一")

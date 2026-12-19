@@ -516,10 +516,8 @@ class OverlayWindow(QWidget):
         self._subtitle_layout.addWidget(self._jp_label)
 
         # English translation — larger, bright
-        self._en_label = QLabel(
-            "先选择游戏或模拟器窗口。开启观察会在后台预译，暂停时按 Ctrl+Alt+T 才识屏。\n"
-            "没有文字的对白可用下方「语音字幕」。"
-        )
+        self._welcome_text = ""
+        self._en_label = QLabel()
         self._en_label.setTextFormat(Qt.TextFormat.PlainText)
         r, g, b, a = self._cfg.overlay.en_color
         self._en_label.setStyleSheet(
@@ -617,7 +615,6 @@ class OverlayWindow(QWidget):
         self._retry_btn.clicked.connect(self._on_retry_clicked)
         self._retry_btn.hide()
         self._capture_btn = QPushButton("识屏翻译", self)
-        self._capture_btn.setToolTip("翻译当前游戏画面（Ctrl+Alt+T）")
         secondary = (
             "QPushButton {color:#e0e5f2; background:#303649; border:0; border-radius:5px;}"
             "QPushButton:hover {background:#46516e; color:white;}"
@@ -630,7 +627,7 @@ class OverlayWindow(QWidget):
         )
         self._voice_btn = QPushButton("语音字幕", self)
         self._voice_btn.setStyleSheet(secondary + "QPushButton:enabled {color:#94efdd; border:1px solid #42736e;}")
-        self._voice_btn.setToolTip("只听选定游戏的声音，或打开音视频文件")
+        self.update_shortcut_hints()
         self._voice_btn.setEnabled(self._translator is not None)
         self._voice_btn.clicked.connect(self._open_voice)
         self._capture_btn.clicked.connect(self._request_screen_fn)
@@ -834,6 +831,25 @@ class OverlayWindow(QWidget):
     # Public API
     # ------------------------------------------------------------------
 
+    def update_shortcut_hints(self):
+        screen, voice = self._cfg.screen_hotkey, self._cfg.voice_hotkey
+        self._capture_btn.setToolTip(f"翻译当前游戏画面（{screen}）")
+        self._voice_btn.setToolTip(f"只听选定游戏的声音，或打开音视频文件。按 {voice} 翻译当前语音字幕。")
+        if self._voice_window is not None:
+            self._voice_window.set_translation_hotkey(voice)
+        if self._en_label.text() == self._welcome_text:
+            self._welcome_text = (
+                f"先选择游戏窗口，按 {screen} 翻译画面。\n"
+                f"没有文字的对白，打开「语音字幕」开始听写，按 {voice} 译这句。"
+            )
+            self._en_label.setText(self._welcome_text)
+
+    def translate_voice(self):
+        """A global key must never start capture, open a window or send audio."""
+        if (self._voice_window is not None and not self.settings_open
+                and QApplication.activeModalWidget() is None and QApplication.activePopupWidget() is None):
+            self._voice_window.translate_visible_caption()
+
     def _open_voice(self):
         if self._voice_window is None:
             from voice_window import VoiceWindow
@@ -843,6 +859,7 @@ class OverlayWindow(QWidget):
             )
         else:
             self._voice_window.target_changed()
+        self._voice_window.set_translation_hotkey(self._cfg.voice_hotkey)
         self._voice_window.showNormal()
         self._voice_window.raise_()
 

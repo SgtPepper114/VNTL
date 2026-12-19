@@ -3,6 +3,8 @@ import math
 import os
 from dataclasses import dataclass, field, asdict
 
+from shortcut_keys import DEFAULT_SCREEN, DEFAULT_VOICE, shortcut_pair
+
 CONFIG_PATH = os.path.expanduser("~/.config/vntl/config.json")
 GAME_TITLE_MAX_LENGTH = 200
 GAME_NOTES_MAX_LENGTH = 4000
@@ -136,6 +138,8 @@ class Config:
     glossary: str = ""
     profiles: dict = field(default_factory=dict)
     memory_version: int = 2
+    screen_hotkey: str = DEFAULT_SCREEN
+    voice_hotkey: str = DEFAULT_VOICE
     controller_enabled: bool = True
     controller_button: str = "GR"  # Legacy setting, migrated to controller_binding.
     controller_binding: dict = field(default_factory=dict)
@@ -238,6 +242,7 @@ def load_config(*, strict: bool = False) -> Config:
             setattr(cfg, name, _bounded_number(data.get(name, default), default, minimum, maximum))
         if cfg.ocr_region_bottom_percent <= cfg.ocr_region_top_percent:
             cfg.ocr_region_bottom_percent = 100
+        cfg.screen_hotkey, cfg.voice_hotkey = shortcut_pair(data.get("screen_hotkey"), data.get("voice_hotkey"))
         controller_enabled = data.get("controller_enabled", True)
         cfg.controller_enabled = controller_enabled if isinstance(controller_enabled, bool) else True
         controller_button = data.get("controller_button", "GR")

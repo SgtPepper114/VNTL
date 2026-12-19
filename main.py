@@ -381,6 +381,7 @@ async def main() -> None:
         translator.rebuild_clients()
         context.update_thresholds(updated.context_summarize_tokens, updated.context_min_recent_lines)
         overlay.update_game_title()
+        overlay.update_shortcut_hints()
         overlay.set_screenshot_enabled(updated.screenshot_enabled)
         overlay.update_observation_controls()
         controller.configure(updated.controller_enabled, binding=updated.controller_binding)
@@ -448,13 +449,15 @@ async def main() -> None:
     screenshots.on_target_changed = target_changed
     overlay.update_context(context.summary, context.history)
     overlay.show()
-    hotkeys = GlobalHotkeys(app, request_screen, overlay.toggle_visible)
+    hotkeys = GlobalHotkeys(app, request_screen, overlay.toggle_visible, overlay.translate_voice,
+                            screen=cfg.screen_hotkey, voice=cfg.voice_hotkey)
+    overlay.try_set_hotkeys = hotkeys.try_set_hotkeys
     controller = ControllerService(app, request_controller_screen,
                                    enabled=cfg.controller_enabled, binding=cfg.controller_binding)
     overlay.controller_status_fn = lambda: controller.status
     overlay.controller_service = controller
     if hotkeys.failed:
-        overlay.show_error_text("", "快捷键被占用：" + "、".join(hotkeys.failed) + "。可使用浮窗按钮。")
+        overlay.show_error_text("", "快捷键被占用：" + "、".join(hotkeys.failed) + "。可使用浮窗按钮，翻译键可在设置中更改。")
 
     def on_exit():
         overlay.stop_voice(shutdown=True)

@@ -111,6 +111,31 @@ class OverlayResizeTests(unittest.TestCase):
             factory.return_value.showNormal.assert_called_once()
             factory.return_value.raise_.assert_called_once()
 
+    def test_voice_hotkey_does_not_open_windows_or_bypass_settings(self):
+        win = self.window
+        win.translate_voice()
+        self.assertIsNone(win._voice_window)
+        voice = win._voice_window = Mock()
+        win._settings_dialog = Mock()
+        win.translate_voice()
+        voice.translate_visible_caption.assert_not_called()
+        win._settings_dialog = None
+        win.translate_voice()
+        voice.translate_visible_caption.assert_called_once_with()
+        self.request.assert_not_called()
+
+    def test_changing_hotkeys_refreshes_hints_but_keeps_translated_dialogue(self):
+        win = self.window
+        self.cfg.screen_hotkey, self.cfg.voice_hotkey = "F8", "F9"
+        win.update_shortcut_hints()
+        self.assertIn("F8", win._en_label.text())
+        self.assertIn("F9", win._voice_btn.toolTip())
+        win.update_text("ありがとう", "谢谢")
+        self.cfg.screen_hotkey = "Ctrl+5"
+        win.update_shortcut_hints()
+        self.assertIn("Ctrl+5", win._capture_btn.toolTip())
+        self.assertEqual(win._en_label.text(), "谢谢")
+
     def test_switch_profiles_saves_old_notes_and_uses_normal_story_switch(self):
         win = self.window
         cfg = self.cfg

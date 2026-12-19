@@ -19,6 +19,8 @@ from PyQt6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from shortcut_keys import DEFAULT_VOICE
+
 logger = logging.getLogger(__name__)
 
 
@@ -84,6 +86,7 @@ class VoiceWindow(QWidget):
         self._attached = False
         self._expanded_geometry = None
         self._partial = ""
+        self._translate_on_final = False
         self._worker_status = ""
         self._narrow = None
         self._controls_width = None
@@ -196,9 +199,9 @@ class VoiceWindow(QWidget):
         self._translate.setCursor(Qt.CursorShape.PointingHandCursor)
         self._translate.setCheckable(True)
         self._translate.toggled.connect(self._on_translate)
-        self._one = button("译这句", lambda: self._translate_one(len(self._cues) - 1))
+        self._one = button("译这句", self._translate_current)
         self._one.setObjectName("one")
-        self._one.setToolTip("只翻译当前已识别的台词，单独请求一次，可能计费。")
+        self.set_translation_hotkey(DEFAULT_VOICE)
         self._state = QLabel("准备就绪")
         self._state.setObjectName("state")
         self._state.setTextFormat(Qt.TextFormat.PlainText)
@@ -719,11 +722,34 @@ class VoiceWindow(QWidget):
             return "排队中"
         return ""
 
+    def set_translation_hotkey(self, label):
+        self._one.setToolTip(f"{label} · 只翻译当前台词。听写中按下会等待本句定稿，可能计费。")
+
+    def translate_visible_caption(self):
+        """Use the visible one-shot button, including its pending and billing guards."""
+        if (self.isVisible() and not self.isMinimized() and self._review_row is None
+                and self._history.state() != QAbstractItemView.State.EditingState):
+            self._one.click()
+
+    def _translate_current(self):
+        if self._partial:
+            # Only arm the current draft. It can be revised several times,
+            # withdrawn without a cue, or cancelled by a source change.
+            self._translate_on_final = True
+            self._refresh_one()
+        else:
+            self._translate_one(len(self._cues) - 1)
+
     def _refresh_one(self):
+        if self._partial:
+            self._one.setText("待定稿" if self._translate_on_final else "译这句")
+            self._one.setEnabled(self._history_available and self._process is not None
+                                 and not self._translate.isChecked() and not self._translate_on_final)
+            return
         row = len(self._cues) - 1
-        waiting = self._progress(row) if row >= 0 and not self._partial else ""
+        waiting = self._progress(row) if row >= 0 else ""
         self._one.setText(waiting or "译这句")
-        self._one.setEnabled(self._history_available and not self._partial and not waiting
+        self._one.setEnabled(self._history_available and not waiting
                              and row >= 0 and self._review_row != row and not self._cues[row].zh)
 
     def _row_action(self, row):
@@ -742,7 +768,7 @@ class VoiceWindow(QWidget):
         with QSignalBlocker(self._history):
             item.setText(label)
             item.setForeground(QColor(color))
-            item.setToolTip(self._one.toolTip() if label == "翻译" else "")
+            item.setToolTip("只翻译本行，可能计费。" if label == "翻译" else "")
 
     def _hover_cell(self, row, col):
         item = self._history.item(row, col)
@@ -817,6 +843,7 @@ class VoiceWindow(QWidget):
         self._buffering = opted_in
         self._target = target
         self._source = source
+        self._translate_on_final = False
         self._partial = ""
         self._gpu_loading = False
         self._cues.clear()
@@ -955,6 +982,8 @@ class VoiceWindow(QWidget):
     def _preview(self, text):
         # Partials are ephemeral. Never queue, persist or export a draft.
         self._partial = text
+        if not text:
+            self._translate_on_final = False
         if self._cues:
             latest = self._cues[-1]
             self._display(latest.jp, latest.zh)
@@ -981,6 +1010,8 @@ class VoiceWindow(QWidget):
         self._dock()
 
     def _append(self, cue):
+        requested = self._translate_on_final
+        self._translate_on_final = False
         self._partial = ""
         index = len(self._cues)
         self._cues.append(cue)
@@ -1003,7 +1034,9 @@ class VoiceWindow(QWidget):
         if follow:
             self._history.scrollToBottom()
         self._display(cue.jp, "")
-        if self._translate.isChecked() and not self._stopping:
+        if requested:
+            self._translate_one(index)
+        elif self._translate.isChecked() and not self._stopping:
             if not self._source and len(self._pending) >= 3:
                 skipped = self._pending.popleft()
                 self._row_action(skipped)
@@ -1181,6 +1214,7 @@ class VoiceWindow(QWidget):
             self._cancel_translations()
 
     def _cancel_translations(self):
+        self._translate_on_final = False
         self._generation += 1
         rows = self._inflight.union(self._pending, self._manual)
         self._pending.clear()

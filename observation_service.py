@@ -513,7 +513,7 @@ class ObservationService:
             elif self._not_ready_reason:
                 self._set_status(self._not_ready_reason)
             if self._cache and not self._reveal():
-                self._set_status("译文已缓存 · 按背键 / Ctrl+Alt+T 显示")
+                self._set_status(f"译文已缓存 · 按手柄键 / {self.cfg.screen_hotkey} 显示")
         elif key:
             self._not_ready_reason = "正在等待文字稳定…"
             self._set_status(self._not_ready_reason)
@@ -568,7 +568,7 @@ class ObservationService:
                     self._not_ready_reason = None
                     self._cache = (ref, translated)
                     if not self._reveal():
-                        self._set_status("译文已缓存 · 按背键 / Ctrl+Alt+T 显示")
+                        self._set_status(f"译文已缓存 · 按手柄键 / {self.cfg.screen_hotkey} 显示")
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -606,7 +606,7 @@ class ObservationService:
                     self.metrics["verified_cache_reuses"] = self.metrics.get("verified_cache_reuses", 0) + 1
                     self.on_memory()
                     if not self._reveal():
-                        self._set_status("译文已缓存 · 按背键 / Ctrl+Alt+T 显示")
+                        self._set_status(f"译文已缓存 · 按手柄键 / {self.cfg.screen_hotkey} 显示")
                     return
                 self.on_memory()
             else:
