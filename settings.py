@@ -1113,7 +1113,8 @@ class SettingsDialog(QDialog):
         lines_row.addStretch()
         parent.addLayout(lines_row)
         summary_note = QLabel(
-            "达到总阈值后，较早记录凑满 12 条或其自身达到阈值的一半时在后台整理，"
+            "达到总阈值后，可整理的记录满 24 条（尚无标准四栏摘要时为 12 条），"
+            "或这些记录自身达到阈值的一半时在后台整理，"
             "不等待下一条翻译，也不占用字幕位置。最近的指定条数保留完整内容。"
             "整理失败会保留原记忆，不会在空闲时连续重试。"
         )

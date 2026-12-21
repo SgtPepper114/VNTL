@@ -100,7 +100,10 @@ class ManualFlowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_invalid_combined_result_falls_back_once(self):
         self.tr._call.return_value = '{"japanese":"一","japanese":"二","scene":"x","chinese":"一"}'
-        self.assertEqual(await self.read(), ("戻る", "入口", None))
+        with self.assertLogs("manual_reader", "WARNING") as records:
+            self.assertEqual(await self.read(), ("戻る", "入口", None))
+        self.assertIn("duplicate", records.output[0])
+        self.assertNotIn("japanese", records.output[0])
         self.tr.read_screen.assert_awaited_once()
         self.assertEqual(self.tr._call.await_count, 1)
 

@@ -8,7 +8,7 @@ from PyQt6 import sip
 from PyQt6.QtCore import Qt, QPoint, QSize, QTimer, QEvent
 from PyQt6.QtGui import QColor, QFont, QPainter
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QApplication, QButtonGroup, QDialog, QDialogButtonBox,
+    QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFrame, QHeaderView, QHBoxLayout, QLabel, QLayout, QLineEdit, QListWidget,
     QListWidgetItem, QMessageBox, QPushButton, QRadioButton, QTextEdit,
     QScrollArea, QSizePolicy, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
@@ -19,7 +19,7 @@ from context_manager import DialogueLine
 from hooker import HookerService, StreamState
 from screenshot_service import ScreenshotService
 from ruby_label import RubyLabel
-from process_catalog import ProcessEntry, list_process_entries
+from process_catalog import ProcessEntry, list_process_entries, memory_hint
 from background_layer import BackgroundLayer, FOREGROUND_KEY
 
 _NATIVE_WINDOW_OPACITY = sys.platform == "win32"
@@ -838,8 +838,11 @@ class OverlayWindow(QWidget):
         if self._voice_window is not None:
             self._voice_window.set_translation_hotkey(voice)
         if self._en_label.text() == self._welcome_text:
+            pid = getattr(self._screenshot_service, "selected_pid", None)
+            intro = (f"当前记忆「{self._cfg.game_title or '未命名'}」"
+                     if isinstance(pid, int) and pid > 0 else "先选择游戏窗口")
             self._welcome_text = (
-                f"先选择游戏窗口，按 {screen} 翻译画面。\n"
+                f"{intro}，按 {screen} 翻译画面。\n"
                 f"没有文字的对白，打开「语音字幕」开始听写，按 {voice} 译这句。"
             )
             self._en_label.setText(self._welcome_text)
@@ -1218,8 +1221,9 @@ class OverlayWindow(QWidget):
             self._backlog_win.close()
             self._backlog_win = None
         self._jp_label.clear()
-        self._en_label.setText("已切换剧情记忆，请读取当前存档的画面。" if self._screenshot_service.is_attached
-                               else "已切换剧情记忆，请选择当前游戏窗口。")
+        self._welcome_text = ("已切换剧情记忆，请读取当前存档的画面。" if self._screenshot_service.is_attached
+                              else "已切换剧情记忆，请选择当前游戏窗口。")
+        self._en_label.setText(self._welcome_text)
         self.update_context(None, [])
 
     def _attach_process(self) -> None:
@@ -1235,12 +1239,24 @@ class OverlayWindow(QWidget):
         dlg.exec()
 
     def _attach_screenshot(self) -> None:
-        def do_attach(pid: int) -> bool:
-            self._screenshot_service.set_pid(pid)
-            self.set_observation_status("游戏窗口已选择，等待画面稳定")
-            return True
-        dlg = ProcessPickerDialog(do_attach, self, title="选择游戏窗口")
+        dlg = GameWindowPickerDialog(self._bind_game_window, self._cfg, self)
         dlg.exec()
+        dlg.deleteLater()
+
+    def _bind_game_window(self, entry: ProcessEntry, title: str) -> bool:
+        if self.is_busy:
+            return False
+        if title != self._cfg.game_title:
+            # Switch first: on_save releases the old PID and rolls back an
+            # unreadable story. Never attach its window to the previous story.
+            self._select_profile(title)
+            if self._cfg.game_title != title:
+                return False
+        self._screenshot_service.set_pid(entry.pid)
+        self._cfg.game_processes[title] = os.path.basename(entry.name)
+        self.set_observation_status("游戏窗口已选择，等待画面稳定")
+        self.update_shortcut_hints()
+        return True
 
     def _pick_streams(self) -> None:
         dlg = StreamPickerDialog(self._hooker, self)
@@ -1591,6 +1607,80 @@ class ProcessPickerDialog(QDialog):
         else:
             QMessageBox.warning(self, "连接失败", self._fail_msg.format(pid=pid))
             self._update_selection()
+
+
+class GameWindowPickerDialog(ProcessPickerDialog):
+    """Choose the destination story before enabling capture, even on double-click."""
+
+    def __init__(self, bind, cfg: Config, parent=None):
+        self._bind = bind
+        self._current = cfg.game_title
+        self._titles = set(cfg.profiles) | {cfg.game_title}
+        self._processes = cfg.game_processes
+        super().__init__(self._bind_selected, parent, title="选择游戏窗口",
+                         fail_msg="未能切换作品或选择窗口。请确认翻译已结束、记忆文件可读。")
+
+    def _build_ui(self):
+        super()._build_ui()
+        row = QHBoxLayout()
+        row.addWidget(QLabel("写入记忆", self))
+        self._memory = QComboBox(self)
+        self._memory.setAccessibleName("写入哪份作品记忆")
+        self._memory.setMinimumHeight(30)
+        self._memory.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self._memory.setMinimumContentsLength(10)
+        for title in sorted(self._titles, key=str.casefold):
+            self._memory.addItem(title or "未命名", title)
+        self._memory.setCurrentIndex(self._memory.findData(self._current))
+        self._memory.currentIndexChanged.connect(self._update_selection)
+        row.addWidget(self._memory, 1)
+        self._hint = QLabel(self)
+        row.addWidget(self._hint)
+        self._switch_btn = QPushButton(self)
+        self._switch_btn.setAutoDefault(False)
+        self._switch_btn.clicked.connect(self._use_suggestion)
+        row.addWidget(self._switch_btn)
+        self.layout().insertLayout(self.layout().count() - 1, row)
+        self._attach_btn.setAutoDefault(False)
+
+    def _entry(self, pid):
+        return next((entry for entry in self._all_items if entry.pid == pid), None)
+
+    def _update_selection(self, *_args):
+        super()._update_selection()
+        entry = self._entry(self._selected_pid())
+        title = self._memory.currentData()
+        self._memory.setToolTip(title or "未命名")
+        hint, self._suggestion = (memory_hint(entry, title, self._titles, self._processes)
+                                  if entry else ("", None))
+        self._hint.setText(hint or "同一模拟器内换游戏时，请核对作品。")
+        self._hint.setStyleSheet("font-weight: bold;" if hint else "")
+        self._switch_btn.setVisible(self._suggestion is not None)
+        if self._suggestion is not None:
+            name = self._suggestion or "未命名"
+            short = self.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, 145)
+            self._switch_btn.setText("改用「" + short.replace("&", "&&") + "」并选择")
+            self._switch_btn.setToolTip(name)
+        self._review = bool(hint)
+        self._attach_btn.setText("确认使用所选记忆" if hint else "选择")
+        self._attach_btn.setDefault(not self._review)
+
+    def _do_attach(self, *_args):
+        # Do not let a habitual double-click or Enter silently write to a
+        # different story. Keep the explicit selection button as an override.
+        if self._review and self.sender() is not self._attach_btn:
+            self._memory.setFocus()
+            return
+        super()._do_attach()
+
+    def _use_suggestion(self):
+        if self._suggestion is not None:
+            self._memory.setCurrentIndex(self._memory.findData(self._suggestion))
+            super()._do_attach()
+
+    def _bind_selected(self, pid):
+        entry = self._entry(pid)
+        return entry is not None and self._bind(entry, self._memory.currentData())
 
 
 # ---------------------------------------------------------------------------

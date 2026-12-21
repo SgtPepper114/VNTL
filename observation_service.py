@@ -86,6 +86,7 @@ class ObservationService:
         self.can_display = can_display
         self.reader = reader or MeikiReader()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vntl-meiki")
+        self._warmup = None
         self._tasks = set()
         self._translation_task = self._scene_task = None
         self._run_task = None
@@ -173,6 +174,20 @@ class ObservationService:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return task
+
+    def warm_manual(self):
+        """Prime CPU sessions after binding, on the same worker as inference."""
+        if self._closed or self.cfg.observation_enabled or self.target_key() is None:
+            return
+        if self._warmup is None or self._warmup.done():
+            self._warmup = self._executor.submit(self._warm_cached)
+
+    def _warm_cached(self):
+        try:
+            self.reader.warm_cached()
+        except Exception as exc:
+            # A later manual read can still fall back to image-only inference.
+            logger.info("Local OCR warmup skipped (%s)", type(exc).__name__)
 
     async def inspect_manual(self, jpeg, previous):
         from manual_reader import inspect_frame

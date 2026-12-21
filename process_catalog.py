@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 import logging
 import sys
+import unicodedata
 
 from hooker import list_processes
 
@@ -32,6 +33,38 @@ class ProcessEntry:
     @property
     def is_application(self) -> bool:
         return bool(self.window_titles)
+
+
+def memory_hint(entry: ProcessEntry, selected: str, titles: set[str],
+                processes: dict[str, str]) -> tuple[str, str | None]:
+    """Explain a possible mismatch, without changing the selected story."""
+    def key(title):
+        return "".join(unicodedata.normalize("NFKC", title).casefold().split())
+
+    # A visible game name is more informative than a shared emulator. Treat
+    # short labels as exact matches to avoid suggesting "A" for "Station".
+    windows = [key(title) for title in entry.window_titles]
+    matches = {title for title in titles if (name := key(title)) and any(
+        name == window or (len(name) >= (3 if name.isascii() else 2) and name in window)
+        for window in windows
+    )}
+    if len(matches) > 1:
+        return "窗口名匹配多个作品", None
+    if matches:
+        title = next(iter(matches))
+        return ("", None) if selected == title else ("窗口名匹配其他作品", title)
+
+    exe = entry.name.casefold()
+    used = {title for title in titles if processes.get(title, "").casefold() == exe}
+    if len(used) > 1:
+        return "此程序用过多份记忆", None
+    if used and selected not in used:
+        return "此程序曾用于其他作品", next(iter(used))
+    if selected in processes and selected not in used:
+        return "上次使用了其他程序", None
+    if len(titles) > 1 and not used:
+        return "首次选择，请核对作品", None
+    return "", None
 
 
 class _WindowAPI:

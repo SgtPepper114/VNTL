@@ -93,6 +93,15 @@ class FuriganaTests(unittest.TestCase):
         with self.assertLogs("furigana", "WARNING"):
             self.assertEqual(self.parse("原文", [("別文", 0, "ベツブン")]), (RubySpan("原文"),))
 
+    def test_only_empty_tokens_at_cursor_are_skipped(self):
+        tokens = [("私", 0, "ワタシ"), ("…", 1, "…"), ("", 2, ""), ("", 2, ""), ("猫", 2, "ネコ")]
+        self.assertEqual(self.parse("私…猫", tokens),
+                         (RubySpan("私", "わたし"), RubySpan("…"), RubySpan("猫", "ねこ")))
+        furigana._annotate_cached.cache_clear()
+        with self.assertLogs("furigana", "WARNING"):
+            self.assertEqual(self.parse("私…猫", [*tokens[:2], ("", 1, ""), tokens[-1]]),
+                             (RubySpan("私…猫"),))
+
     def test_parser_failure_falls_back_and_is_cached(self):
         self.engine.tokenize.side_effect = RuntimeError("test error")
         with self.assertLogs("furigana", "WARNING"):
@@ -195,6 +204,12 @@ class FuriganaIntegrationTests(unittest.TestCase):
         self.assertEqual("".join(span.text for span in spans), text)
         ruby = [(span.text, span.reading) for span in spans if span.reading]
         self.assertEqual(ruby, [("今日", "きょう"), ("学校", "がっこう"), ("行", "い")] * 200)
+
+    def test_real_expanded_punctuation_preserves_both_readings(self):
+        for mark in ("…", "……", "⁉", "‼"):
+            with self.subTest(mark=mark):
+                self.assertAnnotated("学校" + mark + "猫",
+                                     (RubySpan("学校", "がっこう"), RubySpan(mark), RubySpan("猫", "ねこ")))
 
 
 if __name__ == "__main__":

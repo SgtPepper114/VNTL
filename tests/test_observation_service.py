@@ -33,6 +33,22 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.service.aclose()
 
+    async def test_manual_warmup_only_after_binding_has_no_capture_or_model_request(self):
+        self.cfg.observation_enabled = True
+        self.service.warm_manual()
+        self.cfg.observation_enabled = False
+        self.target = None
+        self.service.warm_manual()
+        self.assertIsNone(self.service._warmup)
+        self.target = 1
+        self.service.warm_manual()
+        await asyncio.wait_for(asyncio.wrap_future(self.service._warmup), 2)
+        self.service.reader.warm_cached.assert_called_once()
+        self.service.capture.assert_not_called()
+        self.translator.read_screen.assert_not_called()
+        self.translator.translate_observation.assert_not_called()
+        self.assertEqual(self.context.history, [])
+
     def frame(self, text, now, *, uncertain=False, image=None, boxes=(), confidence=.95):
         self.service.process_frame(image or self.image, OCRResult(text, confidence, boxes, uncertain), now)
 

@@ -32,6 +32,18 @@ class TokenBudgetTests(IsolatedAsyncioTestCase):
         for _ in range(count):
             self.ctx.add_line("次", "下一句")
 
+    async def test_structured_output_only_for_default_deepseek_update(self):
+        self.ctx.summary = "### 1. 人物\n无\n### 2. 当前情境\n书店\n### 3. 已读剧情\n无\n### 4. 术语与译法\n无"
+        self.add(24)
+        self.reply("stop", '{"人物":null,"当前情境":"图书馆","已读剧情":null,"术语与译法":null}')
+        self.assertTrue(await self.tr._summarize_context())
+        self.assertEqual(self.create.await_args.kwargs["response_format"], {"type": "json_object"})
+        self.add(24)
+        self.tr._cfg.summarizer_system_prompt = "写成一段文字"
+        self.reply("stop", "已读内容。")
+        self.assertTrue(await self.tr._summarize_context())
+        self.assertNotIn("response_format", self.create.await_args.kwargs)
+
     def test_batch_even_when_summary_alone_exceeds_threshold(self):
         for i in range(1, 13):
             self.add(1)

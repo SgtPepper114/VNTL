@@ -137,6 +137,8 @@ class Config:
     game_notes: str = ""
     glossary: str = ""
     profiles: dict = field(default_factory=dict)
+    # Local hints only. Never store window titles, PIDs or installation paths.
+    game_processes: dict[str, str] = field(default_factory=dict)
     memory_version: int = 2
     screen_hotkey: str = DEFAULT_SCREEN
     voice_hotkey: str = DEFAULT_VOICE
@@ -181,6 +183,13 @@ def load_config(*, strict: bool = False) -> Config:
             cfg.profiles = {name: {key: normalize_game_text(profile.get(key), limit)
                                    for key, limit in (("notes", GAME_NOTES_MAX_LENGTH), ("terms", 32000))}
                             for name, profile in data["profiles"].items() if isinstance(profile, dict)}
+        if isinstance(data.get("game_processes"), dict):
+            games = set(cfg.profiles) | {cfg.game_title}
+            cfg.game_processes = {
+                title: exe for title, exe in data["game_processes"].items()
+                if title in games and isinstance(exe, str) and 0 < len(exe) <= 255
+                and not any(char in exe for char in "/\\:\r\n")
+            }
         cfg.memory_version = 2 if not data or data.get("memory_version") == 2 else 1
 
         # --- Migration: read legacy single-backend fields ---

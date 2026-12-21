@@ -12,15 +12,17 @@ import unicodedata
 from PIL import Image, ImageChops, ImageDraw
 
 from compact_context import TRANSLATION_RULES, evidence, terms_for
-from local_ocr import MODELS, OCRResult
+from local_ocr import MODELS, MeikiReader, OCRResult
+from manual_quality import review
 
 logger = logging.getLogger(__name__)
 
 _VISION = TRANSLATION_RULES + """
-先识字再翻译，只返回 JSON 对象，字段依次为 japanese、scene、chinese，值均为字符串。
-japanese 仅逐字抄录本图可见的日文对白、旁白、姓名和选项，保留标点、换行和顺序，忽略模拟器与浮窗。不按译法改字，不从历史补字。看不清用 [判读不明]，译文对应 [辨认不清]。
-scene 用一句短中文描述本图可见环境、人物神态，没证据不指名。chinese 仅翻译 japanese。没台词时原文和译文均留空。"""
-_TEXT = TRANSLATION_RULES + "\n仅返回最后标记后的原文的中文译文，不加注释。"
+只返回 JSON 对象，依次三个字符串：
+japanese 逐字抄本图日文对白、旁白、姓名和选项，保留标点换行，忽略浮窗与模拟器，不润色或从历史补字。
+scene 一句简短中文描述本图环境和人物神态，不沿用旧景。
+chinese 逐行译 japanese。看不清写[判读不明]，对应译[辨认不清]。无台词则原文译文留空。"""
+_TEXT = TRANSLATION_RULES + "\n只输出末尾标记后原文的逐行译文。"
 
 
 @dataclass
@@ -28,45 +30,150 @@ class Frame:
     image: Image.Image
     ocr: OCRResult
     confirmed: bool = False
+    reason: str = "no_anchor"
 
 
 def _normalized(text):
     return unicodedata.normalize("NFKC", text).strip()
 
 
-def _only_text_changed(old, new):
-    """Allow image-free translation only on an otherwise pixel-identical screen."""
-    if old.image.size != new.image.size:
+def _advance_motion(old, new, bounds):
+    """Recognize a vertically bobbing advance triangle on a flat dialogue panel.
+
+    Compare both silhouettes. A small dirty rectangle on its own is never
+    sufficient (e.g. another digit, choice marker or part of a portrait).
+    """
+    x, y, right, bottom = bounds
+    w, h = new.size
+    if (x < .83 * w or y < .80 * h or right - x > min(.10 * w, .13 * h)
+            or bottom - y > .12 * h or x < 3 or right > w - 3 or bottom > h - 3):
         return False
+    import numpy as np
+    # Include an unchanged border and the intersection of the two shapes.
+    area = (x - 3, y - 3, right + 3, bottom + 3)
+    shapes = []
+    for image in (old, new):
+        pixels = np.asarray(image.crop(area), dtype=np.int16)
+        background = pixels[0, 0]
+        delta = np.abs(pixels - background).max(axis=2)
+        if max(delta[0].max(), delta[-1].max(), delta[:, 0].max(), delta[:, -1].max()) > 12:
+            return False
+        yy, xx = np.where(delta >= 55)
+        if not len(xx):
+            return False
+        top, left = int(yy.min()), int(xx.min())
+        ink = delta[top:yy.max()+1, left:xx.max()+1] >= 55
+        height, width = ink.shape
+        if not (5 <= height <= h * .055 and 1.25 <= width / height <= 2.8):
+            return False
+        rows = ink.sum(axis=1)
+        left_padding = ink.argmax(axis=1)
+        right_padding = ink[:, ::-1].argmax(axis=1)
+        if (rows[0] < width * .8 or rows[-1] > width * .32
+                or not .40 <= ink.mean() <= .67 or (np.diff(rows) > 1).any()
+                or (rows == 0).any() or np.abs(left_padding - right_padding).max() > 2
+                or np.abs(rows - np.linspace(rows[0], rows[-1], height)).max() > max(2, width * .2)
+                or (np.diff(ink.astype(int), axis=1) == 1).sum(axis=1).max() > 1):
+            return False
+        # Only DCT blocks containing the cursor can have changed. The
+        # capture encoder uses JPEG 4:4:4, with independent 8x8 blocks.
+        blocks = set(zip((yy + area[1]) // 8, (xx + area[0]) // 8))
+        shapes.append((top, left, ink, background, pixels[yy, xx], blocks))
+    (y1, x1, a, bg1, fg1, blocks1), (y2, x2, b, bg2, fg2, blocks2) = shapes
+    if not (x1 == x2 and 0 < abs(y1 - y2) <= a.shape[0] and np.array_equal(a, b)
+            and np.array_equal(bg1, bg2) and np.abs(fg1 - fg2).max() <= 24
+            and np.abs(fg1.mean(axis=0) - fg2.mean(axis=0)).max() <= 3):
+        return False
+    dirty = ImageChops.difference(old.crop(area), new.crop(area))
+    draw = ImageDraw.Draw(dirty)
+    for row, col in blocks1 | blocks2:
+        x0, y0 = int(col * 8) - area[0], int(row * 8) - area[1]
+        draw.rectangle((x0, y0, x0 + 7, y0 + 7), fill=0)
+    return dirty.getbbox() is None
+
+
+def _dialogue_label(text):
+    match = re.match(r"^([ァ-ヿー・A-Za-z.一-龥々]{2,22})[:：\n]", text)
+    return match[1] if match else ""
+
+
+def _change_kind(old, new):
+    if old.image.size != new.image.size:
+        return "size"
     width, height = new.image.size
     diff = ImageChops.difference(old.image, new.image)
     draw = ImageDraw.Draw(diff)
     for frame in (old, new):
         boxes = frame.ocr.boxes
         if not boxes or len(boxes) > 4 or len(boxes) != len(frame.ocr.text.splitlines()):
-            return False
+            return "layout"
+        if (re.search(r"(?m)^[ \t　]*(?:[①-⑳▶▷►◆●■]|(?:[0-9０-９]+|[A-Za-z])[.．、:：)）])", frame.ocr.text)
+                or (len(boxes) > 1 and not re.search(r"[。！？!?…」』]", frame.ocr.text))):
+            return "choices"
         for x, y, right, bottom in boxes:
             # Never mask portraits, large menus, scene art or vertical writing.
-            if y < height * .55 or bottom - y > height * .13 or right - x <= bottom - y:
-                return False
+            if (not (0 <= x < right <= width and height * .55 <= y < bottom <= height)
+                    or bottom - y > height * .13 or right - x <= bottom - y):
+                return "layout"
             draw.rectangle((x - 12, y - 12, right + 12, bottom + 12), fill=0)
-    return diff.getbbox() is None
+    bounds = diff.getbbox()
+    if bounds is None:
+        return "static"
+    # Require dialogue punctuation on both pages for this exception. Never
+    # relax image comparison on menus, or mask an arbitrary screen corner.
+    if (_dialogue_label(old.ocr.text) == _dialogue_label(new.ocr.text)
+            and all(re.search(r"[。！？!?…」』]$", f.ocr.text.strip()) for f in (old, new))
+            and _advance_motion(old.image, new.image, bounds)):
+        return "advance"
+    return "scene"
+
+
+def _only_text_changed(old, new):
+    return _change_kind(old, new) in ("static", "advance")
+
+
+def _dialogue_ocr(result, size):
+    """Discard only known standalone HUD labels well above the dialogue.
+
+    Their pixels are still compared as part of the scene. Never remove a
+    row that could be a bottom option or is not in a known screen corner.
+    """
+    lines = result.text.splitlines()
+    if len(lines) != len(result.boxes) or len(lines) < 2:
+        return result
+    w, h = size
+    keep = [(line, box) for line, box in zip(lines, result.boxes)
+            if not (w * .75 <= box[0] < box[2] <= w and 0 <= box[1] < box[3] <= h * .18
+                    and _normalized(line).upper() in {"SKIP", "AUTO", "LOG"})]
+    if not keep or len(keep) == len(lines) or any(b[1] < h * .55 for _, b in keep):
+        return result
+    return OCRResult("\n".join(line for line, _ in keep), result.confidence,
+                     tuple(b for _, b in keep), result.uncertain)
 
 
 def inspect_frame(reader, jpeg, previous):
     """Runs on the same serialized executor as continuous Meiki inference."""
     if not all((reader.model_dir / asset.filename).is_file() for asset in MODELS):
         return None  # On-demand mode must not block on a first-run model download.
+    if isinstance(reader, MeikiReader) and not reader.warm_cached():
+        return None  # Corrupt assets must not start a repair during manual capture.
     with Image.open(io.BytesIO(base64.b64decode(jpeg))) as image:
         rgb = image.convert("RGB")
-    result = reader.recognize(rgb)
+    result = _dialogue_ocr(reader.recognize(rgb), rgb.size)
     frame = Frame(rgb, result)
-    if (previous and not result.uncertain and result.confidence >= .92
-            and len(result.text.strip()) >= 6 and _only_text_changed(previous, frame)):
+    if not previous:
+        return frame
+    if result.uncertain or result.confidence < .92 or len(result.text.strip()) < 6:
+        frame.reason = "confidence"
+        return frame
+    frame.reason = _change_kind(previous, frame)
+    if frame.reason in ("static", "advance"):
         alternate = rgb.resize((round(rgb.width * .86), round(rgb.height * .86)), Image.Resampling.LANCZOS)
-        check = reader.recognize(alternate)
+        check = _dialogue_ocr(reader.recognize(alternate), alternate.size)
         frame.confirmed = (not check.uncertain and check.confidence >= .88
                            and check.text == result.text)
+        if not frame.confirmed:
+            frame.reason = "scale_disagreement"
     return frame
 
 
@@ -107,14 +214,23 @@ class ManualReader:
             return "", "", None
         hint = frame.ocr.text if frame else ""
         if frame and frame.confirmed and prev:
+            logger.info("Manual screen route=text reason=%s", frame.reason)
             scene = previous[2]
             jp = hint
             # Match a visual name separator already established on this screen.
             if "：" in previous[1] and ":" in prev.ocr.text:
                 jp = re.sub(r"^([^\n:]{1,14}):", r"\1：", jp)
-            return jp, scene, await self._text(jp, scene)
+            zh = await self._text(jp, scene)
+            if not current():
+                return "", "", None
+            return jp, scene, await self._checked(jp, scene, zh)
 
-        data, sent = evidence(self.cfg, self.context, hint)
+        logger.info("Manual screen route=vision reason=%s",
+                    frame.reason if frame else "ocr_unavailable")
+        # Unreliable local readings can still recall a term, but should
+        # never narrow the context provided for an image.
+        reliable = frame and not frame.ocr.uncertain and frame.ocr.confidence >= .92
+        data, sent = evidence(self.cfg, self.context, hint, focus_hint=bool(reliable))
         # Vision models sometimes paraphrase polite expressions when copying.
         # Supply only short, high-confidence candidates and keep the image authoritative.
         if (frame and not frame.ocr.uncertain and frame.ocr.confidence >= .95
@@ -131,9 +247,10 @@ class ManualReader:
             return "", "", None
         try:
             jp, scene, zh = self.tr._parse_screen_result(result, combined=True)
-        except ValueError:
+        except ValueError as exc:
             # One bounded recovery through the separate, strict transcription path.
-            logger.warning("Invalid joint screen result, retrying as separate OCR and translation")
+            logger.warning("Invalid joint screen result (%s), retrying as separate OCR and translation",
+                           getattr(exc, "category", "invalid"))
             jp, scene = await self.tr.read_screen(jpeg)
             return jp, scene, None
         if not jp:
@@ -143,19 +260,36 @@ class ManualReader:
             # A new image call is required after each text-only turn. This bounds
             # the lifetime of visual evidence and avoids chaining OCR errors.
             self.previous = epoch, jp, scene, frame
-        actual = terms_for(self.cfg.glossary, jp)
-        # A visual reading may differ from the candidate used to select terms.
-        # Recover any missing glossary instructions using the actual source.
-        if (not zh or any(sent.get(k) != v or v not in zh for k, v in actual.items()
-                          if not any(k != longer and k in longer for longer in actual))
-                or zh.count("\n") != jp.count("\n")
-                or ("[判读不明]" in jp and "[辨认不清]" not in zh)):
-            zh = await self._text(jp, scene)
-        return jp, scene, zh
+        if self.cfg.manual_reader == "smart" and frame and not self.previous:
+            reason = ("scene_empty" if not scene else "confidence" if
+                      frame.ocr.uncertain or frame.ocr.confidence < .88 else "transcription")
+            logger.info("Manual screen reuse blocked reason=%s", reason)
+        return jp, scene, await self._checked(jp, scene, zh, sent)
 
-    async def _text(self, jp, scene):
+    async def _checked(self, jp, scene, zh, sent=None):
+        # The image may contain terms that were absent from local OCR. Recheck
+        # against the actual source, including on the text-only route.
+        params = dict(scene=scene, terms=terms_for(self.cfg.glossary, jp),
+                      notes=self.cfg.game_notes, history=self.context.history)
+        first = review(jp, zh, sent=sent, **params)
+        if not first.issues:
+            return first.text
+        logger.info("Screen translation text repair: %s", ",".join(first.issues))
+        repaired = review(jp, await self._text(jp, scene, repair=True), **params)
+        best = repaired if repaired.penalty <= first.penalty else first
+        if not best.text:
+            raise RuntimeError("模型没有返回译文，请重试。")
+        if best.issues:
+            logger.info("Screen translation unresolved: %s", ",".join(best.issues))
+        return best.text
+
+    async def _text(self, jp, scene, *, repair=False):
         data, _ = evidence(self.cfg, self.context, jp, scene=scene)
         data = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
         messages = [{"role": "user", "content": f"参考资料 {data}\n[TRANSLATE THIS:]\n{jp}"}]
-        return await self.tr._call("deepseek", self.cfg.translator_model, _TEXT, messages,
+        prompt = _TEXT
+        if repair:
+            prompt += (f"\n逐行对应，输出 {len(jp.splitlines())} 行，逐一核对姓名栏、固定译法和选项。"
+                       "每个 [判读不明] 原位译为 [辨认不清]。")
+        return await self.tr._call("deepseek", self.cfg.translator_model, prompt, messages,
                                    max_tokens=self.cfg.translator_max_tokens, role="translation")

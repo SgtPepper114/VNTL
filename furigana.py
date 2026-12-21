@@ -147,6 +147,10 @@ def _annotate_cached(text: str) -> tuple[RubySpan, ...]:
             for morpheme in analyzer.tokenize(text, _split_mode):
                 start, end = morpheme.begin(), morpheme.end()
                 surface = morpheme.surface()
+                # Sudachi may expand a single punctuation mark (e.g. …) into
+                # multiple tokens. Only the first owns any original characters.
+                if start == end == cursor and surface == "":
+                    continue
                 if not (cursor <= start < end <= len(text)) or text[start:end] != surface:
                     raise ValueError("Tokenizer offsets do not match original subtitle")
                 if start > cursor:

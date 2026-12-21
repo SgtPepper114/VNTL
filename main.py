@@ -444,6 +444,8 @@ async def main() -> None:
         clear_requests(requests)
         summaries.cancel()
         if screenshots.is_attached:
+            if manual.enabled():
+                observer.warm_manual()
             summaries.request()
 
     screenshots.on_target_changed = target_changed

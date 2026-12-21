@@ -3,6 +3,7 @@ Run once per checkout via python tools/benchmark.py PATH --live --output OUT.jso
 Without --live, show fixture counts and make no network calls.
 --check-edit adds a paid translation after changing terminology in-memory.
 --summary-only replaces OCR/translation by the synthetic answers recorded once.
+--summary-pair forces two successive summaries of the same synthetic trace.
 Use --manual smart to exercise the combined path, --screens-only to skip
 summarization, or --matrix for a synthetic 13-page UI stress test.
 """
@@ -57,6 +58,39 @@ MATRIX = (
     ("マスター、もう少しお待ちください。", 2),
     ("扉を開ける\n引き返す", 2),
 )
+
+# The same speaker over several pages, a moving page indicator, two
+# different backdrops, a speaker change, and a menu. All dialogue is invented.
+DIALOGUE = (
+    ("ミオ\n今日は図書室で待っていて。\n本が届いたらすぐに知らせるよ。", 0),
+    ("ミオ\n鍵はもう返したから、\n先生に借りてね。", 0),
+    ("レン\n本はどこに置けばいいの？", 0),
+    ("レン\nこの机の上でいいかな？", 0),
+    ("レン\n外はもう暗くなったね。", 1),
+    ("レン\nまだ誰も来ていないよ。", 1),
+    ("ミオ\nそろそろ帰ろうか。", 1),
+    ("ミオ\n明日の朝、また会おう。", 1),
+    ("駅まで歩く\n図書室に戻る", 1),
+    ("ミオ\n忘れ物はない？", 0),
+    ("ミオ\nこの青い鍵は君のだよね。", 0),
+    ("ミオ\nなくさないように気をつけて。", 0),
+)
+
+
+def dialogue_frame(text, style, index):
+    frame = Image.new("RGB", (1280, 720), ("#8ac1db", "#11213e")[style])
+    draw = ImageDraw.Draw(frame)
+    draw.ellipse((200, 90, 328, 218), fill=("#ffdc44", "#fff5db")[style])
+    draw.rectangle((0, 470, 1279, 719), fill="#123661")
+    path = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts/meiryo.ttc"
+    for row, line in enumerate(text.splitlines()):
+        draw.text((116, 483 + row * 65), line, font=ImageFont.truetype(str(path), 30 if not row else 35),
+                  fill="white", anchor="lt")
+    dy = 5 * (index % 2)
+    draw.polygon([(1170, 658 + dy), (1190, 658 + dy), (1180, 668 + dy)], fill="#eef9ff")
+    buffer = io.BytesIO()
+    frame.save(buffer, format="JPEG", quality=95, subsampling=0)
+    return buffer.getvalue()
 
 
 def matrix_frame(text, style):
@@ -116,7 +150,25 @@ async def benchmark(options):
     else:
         cfg.game_notes += "\n固定译法：\n" + TERMS
     ctx = ContextManager(cfg.context_summarize_tokens, cfg.context_min_recent_lines)
-    if options.matrix:
+    if options.summary_pair:
+        # Two 24-line chapters and a protected tail. Distinctive facts in
+        # each chapter test preservation of earlier clues and uncertainty.
+        for n in range(54):
+            if n == 0:
+                jp, zh = "ミオ：青い鍵の持ち主はまだ分からない。", "ミオ：蓝钥匙的主人还不清楚。"
+            elif n == 24:
+                jp, zh = "レン：貸出番号は０８３１。まだ返していない。", "レン：借阅编号是0831。还没有归还。"
+            else:
+                jp = f"レン：第{n}巻の記録も調べようか。"
+                zh = f"レン：要不要也查查第{n}卷的记录？"
+            ctx.current_scene_description = "图书馆，桌上摊着一本登记簿。"
+            ctx.add_line(jp, zh)
+        samples, frames = [], []
+    elif options.dialogue:
+        seed(ctx)
+        samples = [text for text, _ in DIALOGUE]
+        frames = [dialogue_frame(*row, index) for index, row in enumerate(DIALOGUE)]
+    elif options.matrix:
         cfg.game_title = "月色図書館（架空）"
         cfg.game_notes = "游戏角色名保留日语，现实人物按通用译名。"
         cfg.glossary = "マスター→御主\n星の栞→星笺\n東の書庫→东藏书室"
@@ -154,6 +206,10 @@ async def benchmark(options):
         from manual_reader import ManualReader, inspect_frame
         local = MeikiReader()
         cfg.manual_reader = options.manual
+        if options.prewarm and hasattr(local, "warm_cached"):
+            start = time.perf_counter()
+            result["warmed"] = await asyncio.to_thread(local.warm_cached)
+            result["warmup_seconds"] = round(time.perf_counter() - start, 3)
 
         async def inspect(jpeg, previous):
             return await asyncio.to_thread(inspect_frame, local, jpeg, previous)
@@ -172,11 +228,14 @@ async def benchmark(options):
         options.output.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf8")
 
     async def measured(**kwargs):
-        if len(result["calls"]) >= (20 if options.matrix else 8):
+        if len(result["calls"]) >= (20 if options.matrix or options.dialogue else 8):
             raise RuntimeError("run budget exceeded")
         start = time.perf_counter()
         response = await create(**kwargs)
         usage = response.usage
+        if options.summary_pair:
+            result.setdefault("summary_responses", []).append(response.choices[0].message.content)
+            result.setdefault("formats", []).append(kwargs.get("response_format"))
         counters = {name: getattr(usage, name, None) for name in
                     ("prompt_tokens", "completion_tokens", "prompt_cache_hit_tokens", "prompt_cache_miss_tokens")}
         counters.update(role=role, elapsed=round(time.perf_counter() - start, 3), finish=response.choices[0].finish_reason)
@@ -196,6 +255,8 @@ async def benchmark(options):
                     ctx.current_scene_description = scene
                     ctx.add_line(jp, zh)
             for expected, frame in zip(samples, frames):
+                started = time.perf_counter()
+                call_index = len(result["calls"])
                 role = "ocr"
                 encoded = base64.b64encode(frame).decode("ascii")
                 if manual:
@@ -210,6 +271,8 @@ async def benchmark(options):
                     role = "translation"
                     zh = await tr.translate(jp)
                 result["translations"].append({"expected": expected, "jp": jp, "zh": zh, "scene": scene,
+                                               "elapsed": round(time.perf_counter() - started, 3),
+                                               "roles": [c["role"] for c in result["calls"][call_index:]],
                                                "exact": normalize(expected) == normalize(jp)})
                 persist()
             if options.screens_only:
@@ -221,6 +284,12 @@ async def benchmark(options):
             result["summary_committed"] = await tr._summarize_context()
             result["summary_chars"] = len(ctx.summary)
             result["summary"] = ctx.summary
+            if options.summary_pair and result["summary_committed"]:
+                for i in range(24):
+                    ctx.add_line(f"ミオ：第{i + 60}巻もあるよ。", f"ミオ：还有第{i + 60}卷。")
+                result["second_count"] = ctx.prepare_summarization().count
+                result["second_committed"] = await tr._summarize_context()
+                result["second_summary"] = ctx.summary
             result["history_after"] = len(ctx.history)
             result["app_totals"] = str(getattr(tr, "usage", None))
             if options.check_edit and hasattr(cfg, "glossary"):
@@ -236,6 +305,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkout", type=Path)
     parser.add_argument("--live", action="store_true")
+    parser.add_argument("--prewarm", action="store_true",
+                        help="Load cached OCR before the first page, as with a bound manual window.")
     parser.add_argument("--manual", choices=("smart", "vision"),
                         help="Run the production combined screen path on a supporting checkout.")
     parser.add_argument("--screens-only", action="store_true", help="Skip paid summarization.")
@@ -243,9 +314,12 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check-edit", action="store_true")
     mode.add_argument("--summary-only", action="store_true")
+    mode.add_argument("--summary-pair", action="store_true", help="Force two summaries, no screenshots.")
     mode.add_argument("--matrix", action="store_true", help="Run 13 synthetic pages, no summary. Up to 20 calls.")
+    mode.add_argument("--dialogue", action="store_true",
+                      help="Run 12 synthetic pages with a moving cursor and scene changes. Up to 20 calls.")
     options = parser.parse_args()
-    if options.matrix:
+    if options.matrix or options.dialogue:
         options.screens_only = True
         options.manual = options.manual or "smart"
     if not all((options.checkout / f).is_file() for f in ("translator.py", "config.py", "context_manager.py")):

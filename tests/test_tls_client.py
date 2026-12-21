@@ -85,6 +85,7 @@ class TLSClientTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(http_client.follow_redirects)
                     if provider == "deepseek":
                         self.assertEqual(client.timeout, 45.0)
+                        self.assertEqual(http_client._transport._pool._keepalive_expiry, 60.0)
                         self.assertEqual(client.max_retries, 1)
                 finally:
                     await client.close()

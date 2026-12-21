@@ -21,6 +21,30 @@ def line(text, confidence=0.95, start=0, y=0):
 
 
 class LocalOCRTests(unittest.TestCase):
+    def test_warmup_reuses_validated_sessions_without_download_or_inference(self):
+        engine = Mock()
+        with patch.object(local_ocr, "_verified", return_value=True) as verify, \
+                patch.object(local_ocr, "_create_engine", return_value=engine) as create, \
+                patch.object(local_ocr, "_prepare_models") as prepare:
+            reader = MeikiReader(Path("local-models"), threads=4)
+            self.assertTrue(reader.warm_cached())
+            self.assertTrue(reader.warm_cached())
+            self.assertEqual(verify.call_count, len(local_ocr.MODELS))
+            create.assert_called_once()
+            prepare.assert_not_called()
+            engine.run_ocr.assert_not_called()
+
+    def test_missing_or_invalid_cached_models_never_repaired_during_manual_read(self):
+        from manual_reader import inspect_frame
+        with tempfile.TemporaryDirectory() as folder, patch.object(local_ocr, "_download_model") as fetch:
+            reader = MeikiReader(Path(folder))
+            self.assertFalse(reader.warm_cached())
+            for model in local_ocr.MODELS:
+                (Path(folder) / model.filename).write_bytes(b"corrupt")
+            self.assertIsNone(inspect_frame(reader, "unused", None))
+            fetch.assert_not_called()
+            self.assertIsNone(reader._engine)
+
     def test_reader_is_lazy_and_reuses_engine_without_preparing_models_again(self):
         engine = Mock()
         engine.run_ocr.return_value = [line("ミカ：口ロ一")]

@@ -6,6 +6,8 @@ import re
 from dataclasses import dataclass, field, replace
 from uuid import uuid4
 
+from summary_update import sections
+
 logger = logging.getLogger(__name__)
 
 
@@ -241,7 +243,11 @@ class ContextManager:
 
     _AUTO_BATCH = 12
 
-    def defer_truncated_summary(self, snapshot: SummarySnapshot) -> None:
+    @property
+    def retrying_summary(self) -> bool:
+        return bool(self._retry_after_history_size)
+
+    def defer_summary_retry(self, snapshot: SummarySnapshot) -> None:
         """Do not spend another long completion on the next individual line."""
         if snapshot.generation == self._summary_generation:
             self._retry_after_history_size = len(self.history) + self._AUTO_BATCH
@@ -254,7 +260,10 @@ class ContextManager:
                 or self.estimated_tokens < self._summarize_at_tokens):
             return False
         count = self._summarizable_count()
-        return count >= self._AUTO_BATCH or (
+        # Give well-structured memory twice as much new material per update.
+        # Let older unstructured saves migrate without an extra delay.
+        batch = 2 * self._AUTO_BATCH if sections(self.summary) else self._AUTO_BATCH
+        return count >= batch or (
             count > 0 and sum(self._estimate_line_tokens(line) for line in self.history[:count])
             >= self._summarize_at_tokens / 2
         )
@@ -374,7 +383,9 @@ class ContextManager:
         self._recalculate_tokens()
         return True
 
-    def build_summarization_messages(self, snapshot: SummarySnapshot | None = None) -> list[dict]:
+    def build_summarization_messages(
+        self, snapshot: SummarySnapshot | None = None, *, compact_scenes: bool = False
+    ) -> list[dict]:
         """
         Build a messages list asking the summarizer to compress the current context.
         Returns the messages to send (without the system prompt).
@@ -384,14 +395,25 @@ class ContextManager:
         if snapshot is None:
             return []
         parts = []
+        previous_scene = None
+        skipped_scene = False
         for line in snapshot.prefix:
-            if line.scene_description:
-                parts.append(f"[Scene: {line.scene_description}]")
+            # Compare fields before formatting. A literal [Scene: ...] in game
+            # text is dialogue. Scene-only observations must survive even if
+            # identical, and missing evidence breaks a consecutive run.
+            scene = line.scene_description
+            if compact_scenes and scene and scene.strip() and scene == previous_scene and line.jp.strip():
+                skipped_scene = True
+            elif scene:
+                parts.append(f"[Scene: {scene}]")
+            previous_scene = scene if line.jp.strip() else None
             if line.jp.strip():
                 parts.append(f"[JP] {line.jp}")
                 if line.en.strip():
                     parts.append(f"[ZH] {line.en}")
         history_text = "\n".join(parts)
+        if skipped_scene:
+            history_text = "相邻对白的场景描述完全相同时省略重复标注。未标注处不推断画面变化。\n" + history_text
 
         if snapshot.base_summary:
             prompt = (

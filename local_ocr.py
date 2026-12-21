@@ -468,6 +468,15 @@ class MeikiReader:
         self.threads = threads
         self._engine = None
 
+    def warm_cached(self) -> bool:
+        """Load existing, verified assets only. Never fetch or repair files."""
+        if self._engine is None:
+            paths = tuple(self.model_dir / asset.filename for asset in MODELS)
+            if not all(_verified(path, model) for path, model in zip(paths, MODELS)):
+                return False
+            self._engine = _create_engine(paths, self.threads)
+        return True
+
     def recognize(self, image: Image.Image) -> OCRResult:
         if image.width <= 0 or image.height <= 0:
             raise ValueError("OCR image must have a positive size")
