@@ -93,7 +93,7 @@ def decode(path, *, background=False):
     return x[:limit]
 
 
-def prepare(audio, backing=None, snr_db=8):
+def prepare(audio, backing=None, snr_db=8, gain=1.):
     """Reference RMS excludes added padding. Repeat short backing as needed."""
     signal = np.pad(audio, (int(.6 * RATE), RATE))
     if backing is not None:
@@ -102,7 +102,9 @@ def prepare(audio, backing=None, snr_db=8):
         if rms == 0:
             raise ValueError("Silent background.")
         signal = signal + music * (np.sqrt(np.mean(audio * audio, dtype=np.float64)) / (rms * 10**(snr_db / 20)))
-    return np.rint(signal * (32767 / max(1, float(np.abs(signal).max())))).astype("<i2")
+    # Apply loopback attenuation to the complete mix before s16 quantization.
+    scale = 32767 / max(1, float(np.abs(signal).max()))
+    return np.rint(signal * gain * scale).astype("<i2")
 
 
 def check_status(kind, **fields):
@@ -110,7 +112,7 @@ def check_status(kind, **fields):
         raise RuntimeError("Whisper switched to CPU. Rerun with --model reazon.")
 
 
-def score(base, key, ref, audio, backing, snr_db):
+def score(base, key, ref, audio, backing, snr_db, gain=1.):
     cues, previews, final = [], [], []
 
     def emit(kind, **fields):
@@ -125,7 +127,7 @@ def score(base, key, ref, audio, backing, snr_db):
     engine = worker.SpeechEngine(base.vad, base.recognizer, emit, max_seconds=base.max_seconds,
                                  whisper=base.whisper, live=True)
     # Replay the quantized mono PCM in live frame sizes without writing audio to disk.
-    samples = prepare(audio, backing, snr_db).astype(np.float32) / 32768
+    samples = prepare(audio, backing, snr_db, gain).astype(np.float32) / 32768
     start, cpu = time.perf_counter(), time.process_time()
     for i in range(0, len(samples), worker.WINDOW):
         engine.feed(samples[i:i + worker.WINDOW], i)
@@ -152,7 +154,7 @@ def evaluate(args):
         raise ValueError("Install the ReazonSpeech and Silero models first.")
     base = worker.create_engine(folder, check_status, args.model, live=True)
     try:
-        rows = [score(base, key, ref, decode(path), backing, args.snr_db) for key, path, ref in entries]
+        rows = [score(base, key, ref, decode(path), backing, args.snr_db, args.gain) for key, path, ref in entries]
     finally:
         base.close()
     totals = {k: sum(r[k] for r in rows) for k in (
@@ -162,7 +164,7 @@ def evaluate(args):
     for key in ("first_preview_s", "first_final_s"):
         values = [r[key] for r in rows if r[key] is not None]
         totals["median_" + key] = statistics.median(values) if values else None
-    return dict(model=args.model, snr_db=args.snr_db if backing is not None else None,
+    return dict(model=args.model, gain=args.gain, snr_db=args.snr_db if backing is not None else None,
                 worker_sha256=digest(Path(worker.__file__)), totals=totals, samples=rows)
 
 
@@ -176,7 +178,10 @@ def main(argv=None):
                         help="Installed live model (default: %(default)s). Whisper also uses Reazon for short cues.")
     parser.add_argument("--background", type=Path, help="Loop up to the first 20 seconds of local audio")
     parser.add_argument("--snr-db", type=int, choices=range(31), default=8, metavar="0..30")
+    parser.add_argument("--gain", type=float, default=1., help="Linear input amplitude, e.g. 0.005 for 0.5%%")
     args = parser.parse_args(argv)
+    if not 0 < args.gain <= 1:
+        parser.error("--gain must be greater than 0 and at most 1.")
     try:
         output = local(args.out)
         if output.exists():

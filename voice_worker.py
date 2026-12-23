@@ -183,6 +183,25 @@ class _LiveAudio:
     def __init__(self):
         self.blocks = deque()
         self.used_until = 0
+        self.peak = 0.
+
+    @staticmethod
+    def lift_quiet(samples, peak=None):
+        """Lift weak digital loopback without clipping or changing playback."""
+        if peak is None:
+            import numpy as np
+            peak = float(np.max(np.abs(samples), initial=0.))
+        if 0. < peak < .08:
+            return samples * min(16., .08 / peak)
+        return samples
+
+    def vad_input(self, samples):
+        # Hold recent peaks briefly between syllables. Cap only the history
+        # so one loud effect cannot suppress the next several seconds of speech.
+        import numpy as np
+        peak = float(np.max(np.abs(samples), initial=0.))
+        self.peak = max(peak, min(.1, self.peak) * .5 ** (len(samples) / (.25 * RATE)))
+        return self.lift_quiet(samples, self.peak)
 
     def append(self, start, samples):
         # Own PyAV frame views for the lifetime of the ring.
@@ -233,6 +252,7 @@ class SpeechEngine:
             self.origin = self.position = pts or 0
         if self._live is not None:
             self._live.append(self.position, samples)
+            samples = self._live.vad_input(samples)
         self.position += len(samples)
         self.vad.accept_waveform(samples)
         self.voiced = self.voiced + len(samples) if self.vad.is_speech_detected() else 0
@@ -258,7 +278,7 @@ class SpeechEngine:
         seg = self.vad.current_segment
         samples = self._live.span(self.origin + seg.start, self.position)
         if samples is not None and len(samples) >= int(.55 * RATE):
-            text = self._cpu(samples)
+            text = self._cpu(self._live.lift_quiet(samples))
             if text and text != self._partial and any(c.isalnum() for c in text):
                 self.emit("partial", text=text)
                 self._partial = text
@@ -330,7 +350,10 @@ class SpeechEngine:
             padded = None
             if self._live is not None:
                 padded = self._live.span(begin, begin + len(samples), commit=True)
-            text = self._recognize(padded, samples) if padded is not None else self._recognize(samples)
+            if padded is not None:
+                text = self._recognize(self._live.lift_quiet(padded), samples)
+            else:
+                text = self._recognize(samples)
             if text and any(c.isalnum() for c in text):
                 self._partial = ""
                 fields = {}
@@ -401,11 +424,39 @@ class LoopbackQueue:
                 self.skipped = True
 
 
+class _AppSignal:
+    """Report changes in process-loopback activity, never audio or transcript data."""
+    def __init__(self, started):
+        self.packet = self.sound = self.speech = started
+        self.state = "正在听写所选应用"
+
+    def update(self, now, emit, *, sound=None, voiced=False):
+        # A silent WASAPI packet is different from no packets at all.
+        if sound is not None:
+            self.packet = now
+        if sound:
+            self.sound = now
+        if voiced:
+            self.speech = now
+        if now - self.packet >= 3:
+            state = "未收到音频，请检查所选应用"
+        elif now - self.sound >= 3:
+            state = "应用暂无声音，请检查游戏音量"
+        elif now - self.speech >= 3:
+            state = "已收到声音，等待人声"
+        else:
+            state = "正在听写所选应用"
+        if state != self.state:
+            self.state = state
+            emit("status", text=state, stage="input")
+
+
 def _consume_live(stream, queue, engine, rate, channels, stop, emit):
     import av
     import numpy as np
     resampler = _resampler()
     started = time.monotonic()
+    signal = _AppSignal(started) if stream is None else None
     cursor = 0
     paused = False
     while not stop.is_set() or not queue.frames.empty():
@@ -415,7 +466,10 @@ def _consume_live(stream, queue, engine, rate, channels, stop, emit):
             if stream is not None and not stream.is_active() and not stop.is_set():
                 raise SpeechError("系统播放设备已断开，请重新启动语音字幕。")
             # WASAPI may stop delivering callbacks when no application plays.
-            if not paused and time.monotonic() - started - cursor / rate > .48:
+            now = time.monotonic()
+            if signal is not None and not stop.is_set():
+                signal.update(now, emit)
+            if not paused and now - started - cursor / rate > .48:
                 _feed(engine, resampler, None)
                 engine.finish()
                 resampler = _resampler()
@@ -433,6 +487,8 @@ def _consume_live(stream, queue, engine, rate, channels, stop, emit):
         cursor += len(mono)
         paused = False
         _feed(engine, resampler, frame)
+        if signal is not None and not stop.is_set():
+            signal.update(stamp, emit, sound=np.any(mono), voiced=engine.voiced)
         if queue.skipped:
             queue.skipped = False
             emit("status", text="识别负载较高，部分播放声音已跳过。")

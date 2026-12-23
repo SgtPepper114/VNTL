@@ -64,6 +64,7 @@ class GameSpeechBenchmarkTests(unittest.TestCase):
         clean = bench.prepare(audio)
         self.assertEqual(clean.dtype, np.dtype("<i2"))
         np.testing.assert_array_equal(clean, np.pad(np.full(bench.RATE, 8192), (9600, 16000)))
+        self.assertEqual(bench.prepare(audio, gain=.005)[9600], 41)
         mixed = bench.prepare(audio, audio[:100])
         music = int(np.rint(.25 * 32767 / 10**.4))
         self.assertEqual(mixed[0], music)
@@ -95,10 +96,11 @@ class GameSpeechBenchmarkTests(unittest.TestCase):
                 patch.object(bench.worker, "create_engine", return_value=base) as create, \
                 patch.object(bench.worker, "SpeechEngine", side_effect=replay), \
                 patch("sys.stdout", new_callable=io.StringIO) as stdout:
-            bench.main(self.argv)
+            bench.main(self.argv + ["--gain", ".015"])
         create.assert_called_once_with(bench.worker.MODEL_DIR, bench.check_status, "reazon", live=True)
         base.close.assert_called_once()
         report = json.loads(Path(self.argv[2]).read_text(encoding="utf8"))
+        self.assertEqual(report["gain"], .015)
         totals = report["totals"]
         self.assertEqual(json.loads(stdout.getvalue()), totals)
         self.assertEqual(totals["cer"], 4 / 5)
@@ -121,7 +123,8 @@ class GameSpeechBenchmarkTests(unittest.TestCase):
 
     def test_refuse_existing_output_and_bad_snr_before_loading_models(self):
         self.items(self.item)
-        for args in ([str(self.manifest), "--out", str(self.audio)], self.argv + ["--snr-db", "31"]):
+        for args in ([str(self.manifest), "--out", str(self.audio)], self.argv + ["--snr-db", "31"],
+                     self.argv + ["--gain", "0"], self.argv + ["--gain", "nan"], self.argv + ["--gain", "1.1"]):
             with patch.object(bench, "evaluate") as evaluate, patch("sys.stderr", new_callable=io.StringIO), \
                     self.assertRaises(SystemExit):
                 bench.main(args)

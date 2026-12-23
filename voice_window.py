@@ -152,10 +152,10 @@ class VoiceWindow(QWidget):
             QPushButton#one:disabled {color:#727b91; border-color:#292d3c}
             QPushButton#auto:checked:disabled {color:#9baebb; background:#254340}
             QPushButton[small="true"] {padding:3px 7px}
-            QPushButton#live {background:#75dbca; border-color:#75dbca; color:#122428; font-weight:bold}
-            QPushButton#live:hover {background:#95efdd}
+            QPushButton#live, QPushButton#resume {background:#75dbca; border-color:#75dbca; color:#122428; font-weight:bold}
+            QPushButton#live:hover, QPushButton#resume:hover {background:#95efdd}
             QPushButton#stop {background:#592d3a; color:#ffd8da; border-color:#864452}
-            QPushButton:disabled, QPushButton#live:disabled, QPushButton#stop:disabled,
+            QPushButton:disabled, QPushButton#live:disabled, QPushButton#resume:disabled, QPushButton#stop:disabled,
             QSpinBox:disabled {background:#202331; border-color:#292d3c; color:#727b91}
             QComboBox QAbstractItemView {background:#2a3040; color:white; selection-background-color:#485270}
             QTableWidget {background:#1b1f2c; alternate-background-color:#202433;
@@ -188,6 +188,10 @@ class VoiceWindow(QWidget):
         self._file = button("导入音视频…", self._choose_file)
         self._stop = button("停止", self._stop_clicked)
         self._stop.setObjectName("stop")
+        self._resume = button("开始听写", self._resume_app)
+        self._resume.setObjectName("resume")
+        self._resume.setAccessibleName("开始听写所选应用")
+        self._resume.hide()
         self._compact = QPushButton("精简")
         self._compact.setCursor(Qt.CursorShape.PointingHandCursor)
         self._compact.setCheckable(True)
@@ -208,7 +212,7 @@ class VoiceWindow(QWidget):
         self._state.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._top = QGridLayout()
         self._top.setSpacing(6)
-        for control in (self._translate, self._one, self._compact, self._stop):
+        for control in (self._translate, self._one, self._compact, self._stop, self._resume):
             control.setProperty("small", True)
         layout.addLayout(self._top)
         self._options = QWidget()
@@ -273,7 +277,7 @@ class VoiceWindow(QWidget):
         lines.setContentsMargins(9, 5, 9, 5)
         lines.setSpacing(2)
         lines.setAlignment(Qt.AlignmentFlag.AlignVCenter)
-        self._jp = QLabel("等待日语语音")
+        self._jp = QLabel("点「开始听写」接收字幕，或导入音视频")
         self._zh = QLabel()
         for name, label in (("jp", self._jp), ("zh", self._zh)):
             label.setObjectName(name)
@@ -469,6 +473,9 @@ class VoiceWindow(QWidget):
             self._top.setColumnStretch(1, int(not narrow))
             for i, button in enumerate((self._translate, self._one, self._compact, self._stop)):
                 self._top.addWidget(button, int(narrow), i if narrow else i + 2)
+            # Share the existing stop slot so even the 300px strip can restart.
+            self._top.addWidget(self._resume, int(narrow), 3 if narrow else 5)
+            self._resume.setText("听写" if narrow else "开始听写")
 
         rows = 3 if width < 505 else 2 if width < 815 else 1
         if rows == self._controls_width:
@@ -539,6 +546,7 @@ class VoiceWindow(QWidget):
         for widget in (self._options, self._hint, self._history, self._bottom):
             widget.setVisible(not compact)
         self._compact.setText("历史" if compact else "精简")
+        self._refresh_capture_buttons()
         self._grip.setVisible(compact)
         if compact:
             self._grip.raise_()
@@ -660,7 +668,31 @@ class VoiceWindow(QWidget):
             self._can_fill = False
             if self._process is not None or self._task is not None:
                 self._stop_clicked()
+        if (previous != self._selected_target and self._scope.currentData() == "app"
+                and self._source is None and self._process is None and not self._cues):
+            self._display("点「开始听写」接收字幕" if self._selected_target else "请先在主浮窗选择游戏窗口", "")
         self._refresh()
+
+    def _refresh_capture_buttons(self):
+        active = self._process is not None or self._task is not None
+        show_start = (self._compact.isChecked() and not active and not self._stopping
+                      and self._scope.currentData() == "app" and self._source is None)
+        self._stop.setVisible(not show_start)
+        self._stop.setEnabled(active and not self._stopping)
+        self._resume.setVisible(show_start)
+        self._resume.setEnabled(show_start and self._selected_target is not None and self._confirm.isHidden())
+        self._resume.setToolTip("仅听写所选应用，未导出的字幕会先请求确认。"
+                                if self._selected_target else "请先在主浮窗选择游戏窗口。")
+
+    def _resume_app(self):
+        if (not self._compact.isChecked() or self._scope.currentData() != "app"
+                or self._source is not None or not self._resume.isEnabled()):
+            return
+        # Show the existing replacement prompt where users can read and export
+        # their previous cues. _request rechecks the process identity as usual.
+        if self._dirty:
+            self._compact.setChecked(False)
+        self._request(None)
 
     def _refresh(self):
         active = self._process is not None or self._task is not None
@@ -697,7 +729,7 @@ class VoiceWindow(QWidget):
             self._hint_short = "仅听写所选应用。翻译会发送文字，可能计费。"
         self._hint.setToolTip(self._hint_full)
         self._file.setEnabled(not blocked)
-        self._stop.setEnabled(active and not self._stopping)
+        self._refresh_capture_buttons()
         self._compact.setEnabled(self._confirm.isHidden())
         self._limit.setEnabled(not blocked)
         # While listening the switch remains operable in *both* directions.
@@ -871,6 +903,8 @@ class VoiceWindow(QWidget):
             arguments[1:1] = ["--model", self._model.currentData()]
         if source is None and target is not None and self.isVisible() and not self._compact.isChecked():
             self._compact.setChecked(True)
+        logger.info("ASR starting (%s, %s)", "file" if source else "app" if target else "system",
+                    self._model.currentData())
         proc.start(program, arguments)
 
     def _process_error(self, proc, error):
@@ -914,8 +948,12 @@ class VoiceWindow(QWidget):
             if event.get("stage") == "cpu_only":
                 self._model.setCurrentIndex(self._model.findData("reazon"))
             if not self._stopping:
+                # Input activity must not erase a translation failure or budget notice.
+                activity = event.get("stage") == "input"
+                show = not activity or self._state.text() == self._worker_status
                 self._worker_status = text
-                self._status(text)
+                if show:
+                    self._status(text)
         elif kind == "partial":
             if self._can_fill and not self._stopping and self._process is not None:
                 self._preview(text.strip())
@@ -951,6 +989,8 @@ class VoiceWindow(QWidget):
             if self._selected_target != self._target:
                 self._clear_audio()
         proc.deleteLater()
+        logger.info("ASR finished (exit=%s, stopped=%s, failed=%s, cues=%d)",
+                    code, self._stopping, self._failed, len(self._cues))
         # Native CUDA initialization can terminate the worker before it can
         # send an error. Only retry before opening an audio source, once, with
         # the exact same file or confirmed process identity and the CPU model.
@@ -965,7 +1005,10 @@ class VoiceWindow(QWidget):
             return
         if not self._failed:
             if self._stopping:
-                self._status("已停止")
+                if self._target is not None and self._target != self._selected_target:
+                    self._status("应用已切换，请重新开始听写" if self._selected_target else "请重新选择游戏窗口")
+                else:
+                    self._status("已停止")
             elif code or not self._done:
                 self._status("识别中断，请检查声音设备、模型或文件。")
             elif self._task:
@@ -974,7 +1017,7 @@ class VoiceWindow(QWidget):
                 self._status("识别完成")
             else:
                 self._status("没有检测到人声")
-        if self._failed and not self._cues:
+        if not self._cues:
             self._display(self._state.text(), "")
         self._stopping = False
         self._refresh()

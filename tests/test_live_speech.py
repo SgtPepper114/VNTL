@@ -21,6 +21,24 @@ import whisper_local
 
 
 class AudioWindowTests(unittest.TestCase):
+    def test_only_boost_quiet_live_audio_and_never_clip_transients(self):
+        audio = worker._LiveAudio()
+        normal = np.array([0., -.7, .4], dtype=np.float32)
+        silent = np.zeros(RATE, dtype=np.float32)
+        quiet = np.full(512, -.001, dtype=np.float32)
+        self.assertIs(audio.vad_input(silent), silent)
+        np.testing.assert_allclose(audio.vad_input(quiet), quiet * 16)
+        self.assertIs(audio.vad_input(normal), normal)
+        # No rapid jump in gain in the middle of a normal utterance.
+        self.assertIs(audio.vad_input(quiet), quiet)
+        # Even after a loud game effect, restore gain within a second of
+        # continuous quiet speech, without requiring an all-zero buffer.
+        for _ in range(RATE // 512):
+            recovered = audio.vad_input(quiet)
+        self.assertGreater(np.max(np.abs(recovered)), .01)
+        self.assertIs(audio.vad_input(normal), normal)
+        np.testing.assert_allclose(worker._LiveAudio.lift_quiet(quiet * 20), -.08)
+
     def test_owns_frame_views_and_limits_storage_to_ten_seconds(self):
         audio = worker._LiveAudio()
         values = np.zeros(RATE, dtype=np.float32)
@@ -72,6 +90,27 @@ class StreamingSpeechTests(unittest.TestCase):
 
     def emit(self, kind, **fields):
         self.events.append(dict(type=kind, **fields))
+
+    def test_low_signal_boosts_detector_preview_and_final_but_preserves_review_pcm(self):
+        self.engine.review_buffer = True
+        quiet = np.full(RATE, .002, dtype=np.float32)
+        self.engine.feed(quiet)
+        np.testing.assert_allclose(self.vad.accept_waveform.call_args.args[0], quiet * 16)
+        np.testing.assert_allclose(self.stream.accept_waveform.call_args.args[1], quiet * 16)
+        self.vad.empty.side_effect = [False, True]
+        self.vad.front = SimpleNamespace(start=0, samples=quiet * 16)
+        self.engine.finish()
+        np.testing.assert_allclose(self.stream.accept_waveform.call_args.args[1], quiet * 16)
+        cue = self.events[-1]
+        self.assertEqual((cue["start"], cue["end"]), (0, 1000))
+        self.assertEqual(base64.b64decode(cue["audio"]), np.rint(quiet * 32767).astype("<i2").tobytes())
+        self.assertEqual(self.engine._live.peak, 0)
+
+    def test_file_mode_leaves_quiet_samples_unchanged(self):
+        file_engine = worker.SpeechEngine(self.vad, self.recognizer, self.emit)
+        samples = np.full(512, .001, dtype=np.float32)
+        file_engine.feed(samples)
+        self.assertIs(self.vad.accept_waveform.call_args.args[0], samples)
 
     def test_draft_latency_frequency_and_duplicate_suppression(self):
         self.engine.feed(np.ones(RATE // 2))

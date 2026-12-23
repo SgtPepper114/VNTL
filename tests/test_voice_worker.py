@@ -190,6 +190,40 @@ class SpeechTests(unittest.TestCase):
         q.callback(block, 960, {}, 0)
         self.assertTrue(q.frames.empty())
 
+    def test_app_status_distinguishes_missing_silent_and_non_speech_audio(self):
+        activity = voice._AppSignal(10)
+        activity.update(12.9, self.emit)
+        self.assertEqual(self.events, [])
+        activity.update(13, self.emit)
+        activity.update(15, self.emit)
+        activity.update(16, self.emit, sound=False)
+        activity.update(17, self.emit, sound=True)
+        activity.update(18, self.emit, sound=True)
+        activity.update(19, self.emit, sound=True, voiced=True)
+        activity.update(20, self.emit, sound=True, voiced=True)
+        self.assertEqual([e["text"] for e in self.events], [
+            "未收到音频，请检查所选应用", "应用暂无声音，请检查游戏音量",
+            "已收到声音，等待人声", "正在听写所选应用"])
+        self.assertTrue(all(e["type"] == "status" and e["stage"] == "input" for e in self.events))
+
+    def test_app_callback_pause_reports_once_and_resumes_in_the_same_session(self):
+        q = voice.LoopbackQueue(None, self.stop)
+        q.frames = Mock()
+        q.frames.empty.return_value = True
+
+        def packets():
+            yield Empty
+            yield Empty
+            yield 5., b"\x10\x00" * 4800 * 2
+            self.stop.set()
+            yield Empty
+
+        q.frames.get.side_effect = packets()
+        with patch.object(voice.time, "monotonic", side_effect=[0., 3., 4., 5.1]):
+            voice._consume_live(None, q, self.engine, 48000, 2, self.stop, self.emit)
+        self.assertEqual([e["text"] for e in self.events if e["type"] == "status"],
+                         ["未收到音频，请检查所选应用", "正在听写所选应用"])
+
     def test_silence_flush_and_disconnected_device(self):
         q = voice.LoopbackQueue(self.audio, self.stop)
         q.frames = Mock()
