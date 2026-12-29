@@ -155,6 +155,134 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
         self.display.assert_called_once()
         self.assertEqual(self.translator.translate_observation.await_count, 1)
 
+    def save_edit(self, **changes):
+        data = self.context.to_dict()
+        line = data["history"][0]
+        line.update(changes, revision=line["revision"] + 1)
+        self.context.load_from_dict(data)
+        self.service.memory_edited()
+
+    async def test_edit_reuses_corrected_line_on_the_same_ocr_page(self):
+        self.stable()
+        await self.finish()
+        self.service.request_display()
+        self.save_edit(jp="誰か居る？", en="有人在吗？", scene_description="夜晚")
+        self.stable(now=2)
+        await self.finish()
+        self.assertEqual(len(self.context.history), 1)
+        self.display.assert_called_with("誰か居る？", "有人在吗？", True)
+        self.service.request_display()
+        self.display.assert_called_with("誰か居る？", "有人在吗？", True)
+        self.translator.translate_observation.assert_awaited_once()
+
+    async def test_same_page_variant_does_not_undo_an_edit_or_deletion(self):
+        self.stable("図書室には誰もいなかった。")
+        await self.finish()
+        self.save_edit(jp="図書室には誰も居なかった。", en="图书室里一个人都没有。")
+        self.stable("図書室には誰もいなかつた。", now=2)
+        await self.finish()
+        self.assertEqual([line.jp for line in self.context.history], ["図書室には誰も居なかった。"])
+        self.context.load_from_dict({})
+        self.service.memory_edited()
+        self.stable("図書室には誰もいなかつた。!", now=4)
+        await self.finish()
+        self.assertFalse(self.context.history)
+        self.translator.read_screen.assert_not_awaited()
+        self.stable("次の朝。", now=6)
+        await self.finish()
+        self.assertEqual([line.jp for line in self.context.history], ["次の朝。"])
+
+    async def test_deleted_page_stays_deleted_until_the_screen_changes(self):
+        self.cfg.scene_observation_enabled = True
+        self.stable()
+        await self.finish()
+        self.context.load_from_dict({})
+        self.service.memory_edited()
+        self.stable(now=20)
+        self.service.request_display()
+        await self.finish()
+        self.assertFalse(self.context.history)
+        self.display.assert_not_called()
+        self.translator.translate_observation.assert_awaited_once()
+        self.translator.describe_scene.assert_awaited_once()
+        self.stable("朝になった。", 22)
+        await self.finish()
+        self.assertEqual([line.jp for line in self.context.history], ["朝になった。"])
+
+    async def test_edit_during_translation_and_description_keeps_manual_values(self):
+        release = asyncio.Event()
+
+        async def delayed(*args):
+            await release.wait()
+            return "过时的请求结果"
+
+        self.cfg.scene_observation_enabled = True
+        self.translator.translate_observation.side_effect = delayed
+        self.translator.describe_scene.side_effect = delayed
+        self.stable()
+        await self.finish()
+        self.assertEqual(len(self.context.history), 2)  # includes pending scene
+        self.save_edit(en="手动译文", scene_description="手动场景")
+        release.set()
+        self.stable(now=20)
+        await self.finish()
+        self.service.request_display()
+        self.display.assert_called_once_with("誰かいる？", "手动译文", False)
+        self.assertEqual([(line.en, line.scene_description) for line in self.context.history],
+                         [("手动译文", "手动场景")])
+        self.translator.translate_observation.assert_awaited_once()
+        self.translator.describe_scene.assert_awaited_once()
+
+    async def test_edit_during_vision_waits_for_explicit_translation_of_new_source(self):
+        self.cfg.scene_observation_enabled = True
+        release = asyncio.Event()
+
+        async def delayed(*args):
+            await release.wait()
+            return "古い台詞", "过时的场景"
+
+        self.translator.read_screen.side_effect = delayed
+        self.stable(uncertain=True)
+        await self.finish()
+        self.translator.read_screen.assert_awaited_once()
+        with patch("observation_service.time.monotonic", return_value=1):
+            self.save_edit(jp="君は誰？", en="", scene_description="新场景")
+        release.set()
+        self.stable(now=20, uncertain=True)
+        await self.finish()
+        self.translator.translate_observation.assert_not_awaited()
+        self.translator.describe_scene.assert_not_awaited()
+        self.assertEqual(len(self.context.history), 1)
+        self.service.request_display()
+        await self.finish()
+        self.translator.translate_observation.assert_awaited_once_with(self.context.history[0].observation_id, 2)
+        self.display.assert_called_once_with("君は誰？", "中文译文", False)
+        self.frame("誰かいる？", 21, image=Image.new("RGB", self.image.size, "white"))
+        await self.finish()
+        self.translator.describe_scene.assert_awaited_once()
+
+    async def test_memory_edit_during_viewport_calibration_reuses_bounds_on_fresh_capture(self):
+        self.cfg.auto_game_viewport = True
+        self.service.configure()
+        release = asyncio.Event()
+
+        async def locate(image):
+            await release.wait()
+            return (0, .25, 1, .75)
+
+        self.translator.locate_game_viewport = AsyncMock(side_effect=locate)
+        pending = asyncio.create_task(self.service._prepare_game_frame(
+            self.image, self.context.epoch, self.target))
+        await self.finish()
+        self.context.load_from_dict({"summary": "修订"})
+        self.service.memory_edited()
+        release.set()
+        self.assertIsNone(await asyncio.wait_for(pending, 1))
+        self.assertIsNone(self.service._viewport_task)
+        image = await self.service._prepare_game_frame(self.image, self.context.epoch, self.target)
+        self.assertEqual(image.size, (320, 120))
+        self.translator.locate_game_viewport.assert_awaited_once()
+
     async def test_blinking_tail_keeps_pretranslation_and_manual_cache_available(self):
         text = "ミカ：あんた、キホ先生を疑うわけ？"
         self.translator.read_screen.return_value = (text, "")

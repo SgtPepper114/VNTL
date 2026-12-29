@@ -10,12 +10,12 @@ from PyQt6.QtGui import QColor, QFont, QPainter
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFrame, QHeaderView, QHBoxLayout, QLabel, QLayout, QLineEdit, QListWidget,
-    QListWidgetItem, QMessageBox, QPushButton, QRadioButton, QTextEdit,
-    QScrollArea, QSizePolicy, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QListWidgetItem, QMessageBox, QPushButton, QRadioButton,
+    QScrollArea, QSizePolicy, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from config import Config, OverlayConfig
-from context_manager import DialogueLine
+from story_viewer import ContextViewerWindow
 from hooker import HookerService, StreamState
 from screenshot_service import ScreenshotService
 from ruby_label import RubyLabel
@@ -212,9 +212,10 @@ class BacklogWindow(QWidget):
         self._inner.insertWidget(self._inner.count() - 1, en_lbl)
         self._entries.append((jp_lbl, en_lbl))
 
-    def update_last_entry(self, en: str) -> None:
-        """Replace the EN text of the most recent backlog entry in-place."""
+    def update_last_entry(self, jp: str, en: str) -> None:
+        """Replace the most recent entry, including a corrected source."""
         if self._entries:
+            self._entries[-1][0].setText(jp)
             self._entries[-1][1].setText(en)
 
     def refresh_appearance(self, ov_cfg: OverlayConfig) -> None:
@@ -232,167 +233,6 @@ class BacklogWindow(QWidget):
                 f"color: rgba({r},{g},{b},{a}); "
                 f"font-family: '{ov_cfg.en_font_family}'; font-size: {ov_cfg.en_font_size}pt;"
             )
-
-
-class ContextViewerWindow(QWidget):
-    """
-    Tabbed window showing stored story memory before request budgeting:
-    - Summary tab: the compressed story/character reference produced by the summarizer.
-    - History tab: recent Japanese and Chinese lines with visual cues.
-    """
-
-    def __init__(self, ov_cfg: OverlayConfig, parent=None) -> None:
-        super().__init__(parent, Qt.WindowType.Window | Qt.WindowType.WindowStaysOnTopHint)
-        self.setWindowTitle("剧情记忆")
-        self.resize(520, 620)
-        self._ov_cfg = ov_cfg
-        self._history_entries: list[tuple[QLabel | None, RubyLabel, QLabel]] = []
-        self._build_ui()
-
-    def _build_ui(self) -> None:
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-
-        self._tabs = QTabWidget(self)
-        layout.addWidget(self._tabs)
-
-        # --- Summary tab ---
-        self._summary_edit = QTextEdit()
-        self._summary_edit.setReadOnly(True)
-        self._summary_edit.setPlaceholderText(
-            "还没有剧情摘要。\n\n"
-            "近期记录达到阈值后会自动在后台整理，也可以右键选择“整理剧情摘要”。"
-        )
-        self._tabs.addTab(self._summary_edit, "剧情摘要")
-
-        # --- History tab ---
-        history_widget = QWidget()
-        history_layout = QVBoxLayout(history_widget)
-        history_layout.setContentsMargins(0, 0, 0, 0)
-        self._history_scroll = QScrollArea()
-        self._history_scroll.setWidgetResizable(True)
-        self._history_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._history_container = QWidget()
-        self._history_inner = QVBoxLayout(self._history_container)
-        self._history_inner.setContentsMargins(10, 8, 10, 8)
-        self._history_inner.setSpacing(2)
-        self._history_inner.addStretch()
-        self._history_scroll.setWidget(self._history_container)
-        history_layout.addWidget(self._history_scroll)
-        self._tabs.addTab(history_widget, "近期记录")
-
-        self._apply_style()
-
-    def _apply_style(self) -> None:
-        ov = self._ov_cfg
-        r, g, b, a = ov.bg_color
-        er, eg, eb, ea = ov.en_color
-        bg_css = f"rgba({r},{g},{b},{a})"
-        en_css = f"rgba({er},{eg},{eb},{ea})"
-        self._summary_edit.setStyleSheet(
-            f"QTextEdit {{"
-            f"  background: {bg_css};"
-            f"  color: {en_css};"
-            f"  font-family: '{ov.en_font_family}';"
-            f"  font-size: {ov.en_font_size}pt;"
-            f"  border: none;"
-            f"}}"
-        )
-        self._history_scroll.setStyleSheet(
-            f"QScrollArea {{ background: {bg_css}; border: none; }}"
-        )
-        self._history_container.setStyleSheet(f"background: {bg_css};")
-        for scene_lbl, jp_lbl, en_lbl in self._history_entries:
-            self._style_entry(scene_lbl, jp_lbl, en_lbl)
-
-    def _style_entry(
-        self,
-        scene_lbl: QLabel | None,
-        jp_lbl: RubyLabel,
-        en_lbl: QLabel,
-    ) -> None:
-        ov = self._ov_cfg
-        jp_lbl.setFuriganaEnabled(ov.jp_furigana_enabled)
-        if scene_lbl is not None:
-            jr, jg, jb, ja = ov.jp_color
-            er, eg, eb, ea = ov.en_color
-            scene_size = max(8, int(ov.en_font_size * 0.85))
-            scene_lbl.setStyleSheet(
-                f"color: rgba({(jr+er)//2},{(jg+eg)//2},{(jb+eb)//2},{(ja+ea)//2});"
-                f" font-style: italic;"
-                f" font-family: '{ov.en_font_family}'; font-size: {scene_size}pt;"
-            )
-        jr, jg, jb, ja = ov.jp_color
-        jp_lbl.setStyleSheet(
-            f"color: rgba({jr},{jg},{jb},{ja});"
-            f" font-family: '{ov.jp_font_family}'; font-size: {ov.en_font_size}pt;"
-        )
-        er, eg, eb, ea = ov.en_color
-        en_lbl.setStyleSheet(
-            f"color: rgba({er},{eg},{eb},{ea});"
-            f" font-family: '{ov.en_font_family}'; font-size: {ov.en_font_size}pt;"
-        )
-
-    def set_summary(self, text: str | None) -> None:
-        if text:
-            self._summary_edit.setMarkdown(text)
-        else:
-            self._summary_edit.clear()
-
-    def set_history(self, lines: list[DialogueLine]) -> None:
-        # Clear existing entries
-        for scene_lbl, jp_lbl, en_lbl in self._history_entries:
-            for w in (scene_lbl, jp_lbl, en_lbl):
-                if w is not None:
-                    w.deleteLater()
-        # Remove all widgets except the trailing stretch
-        while self._history_inner.count() > 1:
-            item = self._history_inner.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-        self._history_entries.clear()
-
-        for i, line in enumerate(lines):
-            if i > 0:
-                sep = QFrame(self._history_container)
-                sep.setFrameShape(QFrame.Shape.HLine)
-                sep.setStyleSheet(
-                    "background-color: rgba(80,80,80,80); max-height: 1px; margin: 4px 0;"
-                )
-                self._history_inner.insertWidget(self._history_inner.count() - 1, sep)
-
-            _selectable = (
-                Qt.TextInteractionFlag.TextSelectableByMouse
-                | Qt.TextInteractionFlag.TextSelectableByKeyboard
-            )
-            scene_lbl: QLabel | None = None
-            if line.scene_description:
-                scene_lbl = QLabel(f"场景观察：{line.scene_description}", self._history_container)
-                scene_lbl.setTextFormat(Qt.TextFormat.PlainText)
-                scene_lbl.setWordWrap(True)
-                scene_lbl.setTextInteractionFlags(_selectable)
-                self._history_inner.insertWidget(self._history_inner.count() - 1, scene_lbl)
-
-            jp_lbl = RubyLabel(line.jp, self._history_container,
-                               furigana_enabled=self._ov_cfg.jp_furigana_enabled)
-            jp_lbl.setWordWrap(True)
-            jp_lbl.setTextInteractionFlags(_selectable)
-            if not line.jp:
-                jp_lbl.hide()
-            translation = line.en or ("原文待译" if line.jp else "场景观察（无台词）")
-            en_lbl = QLabel(translation, self._history_container)
-            en_lbl.setTextFormat(Qt.TextFormat.PlainText)
-            en_lbl.setWordWrap(True)
-            en_lbl.setTextInteractionFlags(_selectable)
-            self._history_inner.insertWidget(self._history_inner.count() - 1, jp_lbl)
-            self._history_inner.insertWidget(self._history_inner.count() - 1, en_lbl)
-
-            self._history_entries.append((scene_lbl, jp_lbl, en_lbl))
-            self._style_entry(scene_lbl, jp_lbl, en_lbl)
-
-    def refresh_appearance(self, ov_cfg: OverlayConfig) -> None:
-        self._ov_cfg = ov_cfg
-        self._apply_style()
 
 
 class OverlayWindow(QWidget):
@@ -414,7 +254,8 @@ class OverlayWindow(QWidget):
                  clear_context_fn, compact_context_fn,
                  hooker: HookerService,
                  screenshot_service: ScreenshotService,
-                 get_context_fn=None, request_screen_fn=None, translator=None) -> None:
+                 get_context_fn=None, request_screen_fn=None, translator=None, *,
+                 stories=None, on_story_edited=None) -> None:
         super().__init__()
         self._cfg = cfg
         self._save_fn = save_fn
@@ -424,7 +265,9 @@ class OverlayWindow(QWidget):
         self._compact_context_fn = compact_context_fn
         self._hooker = hooker
         self._screenshot_service = screenshot_service
-        self._get_context_fn = get_context_fn or (lambda: (None, []))
+        self._get_context_fn = get_context_fn
+        self._stories = stories
+        self._on_story_edited = on_story_edited
         self._request_screen_fn = request_screen_fn or (lambda: None)
         self._translator = translator
         self._voice_window = None
@@ -434,6 +277,7 @@ class OverlayWindow(QWidget):
         self._backlog_win: BacklogWindow | None = None
         self._context_viewer: ContextViewerWindow | None = None
         self._retry_fn = None
+        self.retry_observation_id = None
         self.is_busy = False
         self._observation_status_text = "等待选择游戏窗口"
         self.controller_status_fn = lambda: "手柄监听尚未启动"
@@ -574,7 +418,7 @@ class OverlayWindow(QWidget):
             "QPushButton:hover { color: rgba(255,100,100,230); }"
         )
         self._exit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._exit_btn.clicked.connect(QApplication.instance().quit)
+        self._exit_btn.clicked.connect(self._request_exit)
 
         self._minimize_btn = QPushButton("−", self)
         self._minimize_btn.setFixedSize(22, 22)
@@ -990,7 +834,7 @@ class OverlayWindow(QWidget):
         if replace_last and self._backlog:
             self._backlog[-1] = (jp, en)
             if self._backlog_win is not None:
-                self._backlog_win.update_last_entry(en)
+                self._backlog_win.update_last_entry(jp, en)
         else:
             self._backlog.append((jp, en))
             if self._backlog_win is not None:
@@ -1059,9 +903,10 @@ class OverlayWindow(QWidget):
             f"font-size: {self._cfg.overlay.en_font_size}pt;"
         )
 
-    def show_retry_button(self, retry_fn, is_error: bool = False) -> None:
+    def show_retry_button(self, retry_fn, is_error: bool = False, *, observation_id=None) -> None:
         """Show the ↻ retry button; retry_fn is a zero-arg callable."""
         self._retry_fn = retry_fn
+        self.retry_observation_id = observation_id
         if is_error:
             self._retry_btn.setStyleSheet(
                 "QPushButton { color: rgba(220,100,60,220); background: transparent;"
@@ -1080,6 +925,7 @@ class OverlayWindow(QWidget):
     def hide_retry_button(self) -> None:
         """Hide the ↻ retry button and clear any pending retry."""
         self._retry_fn = None
+        self.retry_observation_id = None
         self._position_top_buttons()
 
     def set_scene_describe_error(self) -> None:
@@ -1208,8 +1054,8 @@ class OverlayWindow(QWidget):
             if self._load_context_fn(path) is False:
                 return
             self.hide_retry_button()
-            summary, history = self._get_context_fn()
-            self.update_context(summary, history)
+            if self._get_context_fn:
+                self.update_context(*self._get_context_fn())
 
     def _on_clear_context(self) -> None:
         self._clear_context_fn()
@@ -1283,18 +1129,35 @@ class OverlayWindow(QWidget):
 
     def _toggle_context_viewer(self) -> None:
         if self._context_viewer is None:
-            self._context_viewer = ContextViewerWindow(self._cfg.overlay)
+            self._context_viewer = ContextViewerWindow(
+                self._cfg.overlay, stories=self._stories,
+                on_edited=self._on_story_edited, is_busy=lambda: self.is_busy,
+            )
         if self._context_viewer.isVisible():
-            self._context_viewer.hide()
+            self._context_viewer.close()
         else:
-            summary, history = self._get_context_fn()
-            self._context_viewer.set_summary(summary)
-            self._context_viewer.set_history(history)
+            if self._stories is not None:
+                self._context_viewer.refresh()
+            elif self._get_context_fn:
+                self.update_context(*self._get_context_fn())
             self._context_viewer.show()
             self._context_viewer.raise_()
 
+    @property
+    def editing_memory(self) -> bool:
+        return self._context_viewer is not None and self._context_viewer.editing
+
+    @property
+    def memory_clipboard(self) -> bool:
+        return self.editing_memory or (self._context_viewer is not None and self._context_viewer.copied_in_editor)
+
+    def _request_exit(self):
+        if self.editing_memory and not self._context_viewer.close():
+            return
+        QApplication.instance().quit()
+
     def update_context(self, summary: str | None, history: list) -> None:
-        if self._context_viewer is not None:
+        if self._context_viewer is not None and not self.editing_memory:
             self._context_viewer.set_summary(summary)
             self._context_viewer.set_history(history)
 

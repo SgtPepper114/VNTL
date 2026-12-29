@@ -33,7 +33,7 @@ from controller_binding import binding_label
 from fonts import initialize_fonts
 from screenshot_service import ScreenshotService
 from story_library import StoryLibrary, save_context_file
-from manual_reader import ManualReader
+from manual_reader import ManualReader, ScreenCache
 from summary_worker import BackgroundSummarizer
 from observation_service import ObservationService
 
@@ -136,7 +136,7 @@ async def input_loop(translator, overlay, hooker, screenshots, cfg, context, req
 async def _process_inputs(translator, overlay, hooker, screenshots, cfg, context, requests,
                           summaries, observer, autosave, manual):
     clipboard = QApplication.clipboard()
-    cached_screen = None
+    cached_screen = manual.screen_cache if manual is not None else ScreenCache()
     last_clipboard = clipboard.text().strip()
     while True:
         command, text = "", ""
@@ -160,7 +160,7 @@ async def _process_inputs(translator, overlay, hooker, screenshots, cfg, context
                     pass
             if not command and cfg.clipboard_enabled:
                 current = clipboard.text().strip()
-                if current and current != last_clipboard:
+                if current and current != last_clipboard and not overlay.memory_clipboard:
                     command, text = "text", current
                 last_clipboard = current
         if not command:
@@ -205,15 +205,20 @@ async def _process_inputs(translator, overlay, hooker, screenshots, cfg, context
                 # new target, changed settings or reloaded route must bypass it.
                 screen_key = (operation_epoch, operation_target, hashlib.sha256(image.encode()).digest())
                 last = context.history[-1] if context.history else None
-                if last and last.en and cached_screen == (screen_key, last.observation_id, last.revision):
+                same_frame = cached_screen.matches(screen_key, last)
+                if same_frame and last.en:
                     logger.info("Screen cache hit")
                     overlay.update_text(last.jp, last.en, replace_last=True)
-                    overlay.show_retry_button(lambda t=last.jp: enqueue(requests, "retry", t))
+                    overlay.show_retry_button(lambda t=last.jp: enqueue(requests, "retry", t),
+                                              observation_id=last.observation_id)
                     continue
-                cached_screen = None
+                cached_screen.bind(None, None)
                 overlay.show_loading("正在识别日文与画面…")
                 logger.info("Translation stage: read_screen")
-                if manual is not None:
+                if same_frame:
+                    # A corrected source was saved with the translation cleared.
+                    text, scene = last.jp, last.scene_description
+                elif manual is not None:
                     text, scene, prepared = await manual.read(image, operation_current)
                 else:
                     text, scene = await translator.read_screen(image)
@@ -262,12 +267,13 @@ async def _process_inputs(translator, overlay, hooker, screenshots, cfg, context
             overlay.update_text(text, translated, replace_last=replaced)
             overlay.update_context(context.summary, context.history)
             autosave()
-            if command == "screen" and context.history:
-                last = context.history[-1]
-                cached_screen = (screen_key, last.observation_id, last.revision)
+            last = context.history[-1] if context.history else None
+            if command == "screen" and last:
+                cached_screen.bind(screen_key, last)
             else:
-                cached_screen = None
-            overlay.show_retry_button(lambda t=text: enqueue(requests, "retry", t))
+                cached_screen.bind(None, None)
+            overlay.show_retry_button(lambda t=text: enqueue(requests, "retry", t),
+                                      observation_id=last.observation_id if last else None)
             summaries.request()
         except Exception as exc:
             if not operation_current():
@@ -405,10 +411,31 @@ async def main() -> None:
         summaries.request()
         return True
 
+    def story_edited(original):
+        # The edit is already on disk. Rebind the active page without resetting
+        # the game, clearing the backlog, stopping voice, or starting a new call.
+        summaries.cancel()
+        clear_requests(requests)
+        manual.memory_edited()
+        observer.memory_edited()
+        if original is not None and original.observation_id == overlay.retry_observation_id:
+            updated = context.get_observation(original.observation_id)
+            if updated is None or not updated.jp:
+                overlay.hide_retry_button()
+            else:
+                if updated.en:
+                    overlay.update_text(updated.jp, updated.en, replace_last=True)
+                else:
+                    overlay.show_error_text(updated.jp, "原文待译")
+                overlay.show_retry_button(
+                    lambda: observer.request_display(retry=True)
+                    if cfg.observation_enabled and observer.current_id == updated.observation_id
+                    else enqueue(requests, "retry", updated.jp), observation_id=updated.observation_id)
+
     overlay = OverlayWindow(
         cfg, on_save, export_context, load_context,
         load_context, lambda: enqueue(requests, "compact"), hooker, screenshots,
-        get_context_fn=lambda: (context.summary, context.history),
+        stories=stories, on_story_edited=story_edited,
         request_screen_fn=request_screen, translator=translator,
     )
     summaries = make_summary_worker(translator, overlay, cfg, context, stories.save)
@@ -422,7 +449,8 @@ async def main() -> None:
         overlay.show()
         overlay.update_text(jp, zh, replace_last=replace)
         overlay.show_retry_button(lambda t=jp: observer.request_display(retry=True)
-                                  if cfg.observation_enabled else enqueue(requests, "retry", t))
+                                  if cfg.observation_enabled else enqueue(requests, "retry", t),
+                                  observation_id=observer.current_id)
 
     observer = ObservationService(
         cfg, context, translator,

@@ -118,6 +118,11 @@ class ContextManager:
         """Session fence for async callers; ordinary history updates preserve it."""
         return self._observation_epoch
 
+    @property
+    def summary_scene_description(self) -> str | None:
+        """Last compacted scene, used when no newer observation supplies one."""
+        return self._summary_scene_description
+
     def invalidate_observations(self) -> None:
         """Invalidate in-flight work while keeping already committed memory."""
         self._observation_epoch += 1

@@ -1,6 +1,8 @@
 """Network-free coverage for manual image routing, extraction and compact context."""
 import asyncio
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -10,9 +12,10 @@ from PIL import Image
 import main
 from compact_context import select_facts, terms_for
 from config import Config
-from context_manager import ContextManager
+from context_manager import ContextManager, DialogueLine
 from local_ocr import OCRResult
 from manual_reader import ManualReader, Frame, _only_text_changed
+from story_library import StoryLibrary
 from translator import Translator
 
 
@@ -168,6 +171,46 @@ class ManualFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.ctx.history), 1)
         self.assertEqual(self.ctx.history[0].scene_description, "图书馆")
         self.assertEqual(self.ctx.history[0].en, "ミオ：还给我。")
+
+    async def test_same_frame_after_edit_reuses_correction_until_explicit_retry(self):
+        requests = asyncio.Queue()
+        overlay, done = Mock(), asyncio.Event()
+        overlay.set_busy.side_effect = lambda busy: None if busy else done.set()
+
+        async def trigger(command="screen", text=""):
+            done.clear()
+            main.enqueue(requests, command, text)
+            await asyncio.wait_for(done.wait(), 2)
+
+        with TemporaryDirectory() as tmp, \
+                patch.object(main, "QApplication", NS(clipboard=lambda: NS(text=lambda: ""))), \
+                patch.object(main, "capture_game", AsyncMock(return_value="same jpeg")):
+            lib = StoryLibrary(self.ctx, self.cfg, Path(tmp))
+            task = asyncio.create_task(main.input_loop(
+                self.tr, overlay, NS(is_attached=False), NS(generation=1), self.cfg, self.ctx,
+                requests, Mock(), autosave=lib.save, manual=self.reader))
+            try:
+                await trigger()
+                lib.edit_line(self.ctx.epoch, self.ctx.history[-1], DialogueLine("返してよ。", "还给我呀。"))
+                self.reader.memory_edited()
+                await trigger()
+                overlay.update_text.assert_called_with("返してよ。", "还给我呀。", replace_last=True)
+                self.tr._call.assert_awaited_once()
+                lib.edit_line(self.ctx.epoch, self.ctx.history[-1], DialogueLine("返してよ！"))
+                self.reader.memory_edited()
+                self.tr._call.return_value = "还给我！"
+                await trigger()
+                self.assertEqual(self.tr._call.await_count, 2)
+                self.assertEqual(self.ctx.history[-1].jp, "返してよ！")
+                self.assertEqual(self.ctx.history[-1].en, "还给我！")
+                self.assertEqual(len(self.ctx.history), 1)
+                self.tr._call.return_value = "快还给我！"
+                await trigger("retry", "返してよ！")
+                self.assertEqual(self.ctx.history[-1].en, "快还给我！")
+                self.assertEqual(self.tr._call.await_count, 3)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
     async def test_failed_joint_request_retries_capture_and_keeps_previous_translation(self):
         self.ctx.add_line("前", "上一页")

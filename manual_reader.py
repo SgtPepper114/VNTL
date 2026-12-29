@@ -177,12 +177,39 @@ def inspect_frame(reader, jpeg, previous):
     return frame
 
 
+@dataclass
+class ScreenCache:
+    """An exact frame refers to a saved line, never a second copy of its text."""
+
+    key: tuple | None = None
+    ref: tuple | None = None
+
+    def bind(self, key, line):
+        self.key = key
+        self.ref = (line.observation_id, line.revision) if line else None
+
+    def matches(self, key, line):
+        return (self.key == key and line is not None and bool(line.jp)
+                and self.ref == (line.observation_id, line.revision))
+
+    def memory_edited(self, context):
+        # Rebind only across this edit, never across a route, target or settings
+        # change. Repeating the same capture must not overwrite a correction.
+        last = context.history[-1] if context.history else None
+        if (self.key and self.key[0] + 1 == context.epoch and last
+                and self.ref and self.ref[0] == last.observation_id):
+            self.bind((context.epoch, *self.key[1:]), last)
+        else:
+            self.bind(None, None)
+
+
 class ManualReader:
     """Optional single-request path. The main loop owns the memory commit."""
     def __init__(self, cfg, context, translator, inspect):
         self.cfg, self.context = cfg, context
         self.tr, self.inspect = translator, inspect
         self.previous = None
+        self.screen_cache = ScreenCache()
 
     def enabled(self):
         cfg = self.cfg
@@ -193,6 +220,11 @@ class ManualReader:
 
     def reset(self):
         self.previous = None
+        self.screen_cache.bind(None, None)
+
+    def memory_edited(self):
+        self.previous = None
+        self.screen_cache.memory_edited(self.context)
 
     async def read(self, jpeg, current):
         if not self.enabled():

@@ -23,6 +23,7 @@ from text_stability import TextStabilizer
 logger = logging.getLogger(__name__)
 
 _LOCAL_ERROR_LOG_INTERVAL = 30.0
+_REMOVED_LINE = "当前台词已移除，等待新的台词…"
 _VIEWPORT_TIMEOUT = 12.0
 _VIEWPORT_RETRY_DELAYS = (5.0, 15.0, 30.0, 60.0)
 # These messages originate in our capture code. Unknown exception text can
@@ -102,6 +103,7 @@ class ObservationService:
         self._requested = False
         self._current = None  # (observation ID, revision)
         self._current_page = None
+        self._edited_page = None
         self._current_text = ""
         self._local_text = ""
         self._valid = False
@@ -117,7 +119,7 @@ class ObservationService:
         self._suppressed_keys = set()
         self._page_raw_keys = set()
         self._page_raw_page = None
-        self._vision_ref = None
+        self._vision_image = None
         self._ocr_failed_until = 0.0
         self._viewport_size = None
         self._viewport_rect = None
@@ -224,13 +226,14 @@ class ObservationService:
         self.scene_gate = SceneGate()
         self._current = self._cache = self._displayed = None
         self._current_page = None
+        self._edited_page = None
         self._current_text = ""
         self._local_text = ""
         self._last_reveal = None
         self._displayed_page = None
         self._valid = self._requested = False
         self._last_raw_key = self._last_frame = self._last_ocr = None
-        self._suppressed_key = self._vision_ref = None
+        self._suppressed_key = self._vision_image = None
         self._suppressed_keys.clear()
         self._page_raw_keys.clear()
         self._page_raw_page = None
@@ -246,6 +249,41 @@ class ObservationService:
         self._viewport_retry_at = None
         self._viewport_failures = 0
         self._wake.set()
+
+    @property
+    def current_id(self):
+        return self._current[0] if self._current else None
+
+    def memory_edited(self):
+        """Adopt a saved edit on this route without reading a paused page again."""
+        # load_from_dict advanced the epoch and dropped pending scene slots.
+        # Keep the local OCR representative separate from the corrected source.
+        # Resetting stability or the scene gate would record the same frame again.
+        for task in (self._translation_task, self._scene_task):
+            if task is not None:
+                task.cancel()
+        if self._vision_image is not None:
+            # A cancelled visual check would otherwise trigger a second,
+            # scene-only request on the very next identical frame.
+            self.scene_gate.submitted(self._vision_image, (), time.monotonic())
+        self._translation_task = self._scene_task = self._vision_image = None
+        self._epoch = self.context.epoch
+        self._requested = False
+        if self._current is None:
+            return
+        line = self.context.get_observation(self._current[0])
+        if line is None or line.revision != self._current[1]:
+            self._edited_page = self._current_page
+        if line is None or not line.jp.strip():
+            self._current = self._current_page = self._cache = None
+            self._current_text = ""
+            self._valid = False
+            self._not_ready_reason = _REMOVED_LINE
+            return
+        self._current = (line.observation_id, line.revision)
+        self._current_text = line.jp
+        self._cache = (self._current, line.en) if line.en.strip() else None
+        self._not_ready_reason = None if self._cache else "原文待译 · 按翻译键翻译"
 
     def start(self):
         if self._run_task is None:
@@ -388,11 +426,15 @@ class ObservationService:
             if self._closed or asyncio.current_task().cancelling():
                 raise
             return None
-        if not self._live(epoch) or target != self.target_key() or self._viewport_task is not request:
+        # Calibration is independent of story memory. Across an edit keep the
+        # bounds for the same target, but let the sampler capture a fresh frame.
+        if not self._live(self._epoch) or target != self.target_key() or self._viewport_task is not request:
             return None
         self._viewport_task = None
         self._not_ready_reason = "等待读取当前画面…"
         self._record_game_viewport(image, bounds)
+        if epoch != self._epoch:
+            return None
         return image.crop(self._viewport_rect) if self._viewport_rect else image
 
     async def run(self):
@@ -478,6 +520,12 @@ class ObservationService:
             self._last_raw_key, self._last_raw_change = key, now
         event = self.stability.observe(result.text, now, boxes=result.boxes,
                                        confidence=result.confidence)
+        # A persistent OCR variant of this page must not overwrite a manual
+        # correction or restore a deleted record. A new page resumes normal OCR.
+        if self.stability.page != self._edited_page:
+            self._edited_page = None
+        else:
+            event = None
         if self.stability.page != self._page_raw_page:
             self._page_raw_keys.clear()
             self._page_raw_page = self.stability.page
@@ -512,9 +560,9 @@ class ObservationService:
                 self._translation_task.cancel()
             if result.uncertain or event.reason in ("fuzzy", "boxes", "timeout"):
                 self._not_ready_reason = "正在校验当前画面文字…"
-                self._vision_ref = self._current
+                self._vision_image = image.copy()
                 self._translation_task = self._spawn(self._resolve_uncertain(
-                    self._current, image.copy(), previous_translation=previous_translation))
+                    self._current, self._vision_image, previous_translation=previous_translation))
             else:
                 self._not_ready_reason = "台词已稳定 · 正在后台预译…"
                 self._start_translation(self._current)
@@ -523,14 +571,14 @@ class ObservationService:
             if self._cache:
                 self._not_ready_reason = None
             elif self._translation_task and not self._translation_task.done():
-                self._not_ready_reason = ("正在校验当前画面文字…" if self._vision_ref is not None
+                self._not_ready_reason = ("正在校验当前画面文字…" if self._vision_image is not None
                                           else "台词已稳定 · 正在后台预译…")
             elif self._not_ready_reason:
                 self._set_status(self._not_ready_reason)
             if self._cache and not self._reveal():
                 self._set_status(f"译文已缓存 · 按手柄键 / {self.cfg.screen_hotkey} 显示")
         elif key:
-            self._not_ready_reason = "正在等待文字稳定…"
+            self._not_ready_reason = _REMOVED_LINE if self.stability.is_stable else "正在等待文字稳定…"
             self._set_status(self._not_ready_reason)
         else:
             self._not_ready_reason = "观察中 · 当前画面暂无台词"
@@ -539,7 +587,7 @@ class ObservationService:
         # Scene descriptions wait for stable dialogue/blank text too. Character
         # boxes mask the dialogue so typewriter pixels do not count as scenes.
         quiet = self.stability.is_stable or (not key and now - self._last_raw_change >= self.cfg.ocr_stable_ms / 1000)
-        if self.cfg.scene_observation_enabled and quiet and self._vision_ref is None:
+        if self.cfg.scene_observation_enabled and quiet and self._vision_image is None:
             boxes = tuple((x1 / image.width, (y1 + top) / image.height,
                            x2 / image.width, (y2 + top) / image.height)
                           for x1, y1, x2, y2 in result.boxes)
@@ -562,6 +610,7 @@ class ObservationService:
     def _start_translation(self, ref):
         if self._translation_task and not self._translation_task.done():
             self._translation_task.cancel()
+        self._vision_image = None
         self._not_ready_reason = "台词已稳定 · 正在后台预译…"
         self._translation_task = self._spawn(self._translate(ref))
 
@@ -594,7 +643,6 @@ class ObservationService:
 
     async def _resolve_uncertain(self, ref, image, *, previous_translation=None):
         epoch = self._epoch
-        original_ref = ref
         try:
             self.metrics["vision_fallbacks"] += 1
             jp, scene = await asyncio.wait_for(
@@ -650,8 +698,8 @@ class ObservationService:
             if self._live(epoch, ref):
                 await self._translate(ref)
         finally:
-            if self._vision_ref == original_ref:
-                self._vision_ref = None
+            if self._vision_image is image:
+                self._vision_image = None
 
     async def _describe(self, ref, image, text, dialogue_ref=None):
         epoch = self._epoch
